@@ -229,7 +229,7 @@ async function handleOrderStats(req, res) {
             totalOrders, pendingOrders, confirmedOrders, processingOrders,
             packedOrders, shippedOrders, outForDeliveryOrders, deliveredOrders,
             cancelledOrders, refundedOrders, returnedOrders, todayOrders, monthOrders,
-            revenueResult, ordersByDay, ordersByMonth, revenueByMonth, topProducts, topReturned
+            revenueResult, pendingRevenueResult, ordersByDay, ordersByMonth, revenueByMonth, topProducts, topReturned
         ] = await Promise.all([
             Order.countDocuments(),
             Order.countDocuments({ status: 'pending' }),
@@ -245,16 +245,68 @@ async function handleOrderStats(req, res) {
             Order.countDocuments({ createdAt: { $gte: todayStart } }),
             Order.countDocuments({ createdAt: { $gte: monthStart } }),
             Order.aggregate([
-                { $match: { status: { $nin: ['cancelled', 'refunded'] } } },
+                {
+                    $match: {
+                        status: { $nin: ['cancelled', 'refunded'] },
+                        'paymentDetails.paymentStatus': { $in: ['completed', 'partially_refunded'] }
+                    }
+                },
+                { $group: { _id: null, total: { $sum: { $subtract: ['$total', { $ifNull: ['$refundAmount', 0] }] } } } }
+            ]),
+            Order.aggregate([
+                {
+                    $match: {
+                        status: { $nin: ['cancelled', 'refunded'] },
+                        'paymentDetails.paymentStatus': 'pending'
+                    }
+                },
                 { $group: { _id: null, total: { $sum: '$total' } } }
             ]),
             Order.aggregate([
                 { $match: { createdAt: { $gte: new Date(now.getTime() - 30 * 86400000) } } },
-                { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } }, count: { $sum: 1 }, revenue: { $sum: { $cond: [{ $in: ['$status', ['cancelled', 'refunded']] }, 0, '$total'] } } } },
+                {
+                    $group: {
+                        _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
+                        count: { $sum: 1 },
+                        revenue: {
+                            $sum: {
+                                $cond: [
+                                    {
+                                        $and: [
+                                            { $nin: ['$status', ['cancelled', 'refunded']] },
+                                            { $in: ['$paymentDetails.paymentStatus', ['completed', 'partially_refunded']] }
+                                        ]
+                                    },
+                                    { $subtract: ['$total', { $ifNull: ['$refundAmount', 0] }] },
+                                    0
+                                ]
+                            }
+                        }
+                    }
+                },
                 { $sort: { _id: 1 } }
             ]),
             Order.aggregate([
-                { $group: { _id: { year: { $year: '$createdAt' }, month: { $month: '$createdAt' } }, count: { $sum: 1 }, revenue: { $sum: { $cond: [{ $in: ['$status', ['cancelled', 'refunded']] }, 0, '$total'] } } } },
+                {
+                    $group: {
+                        _id: { year: { $year: '$createdAt' }, month: { $month: '$createdAt' } },
+                        count: { $sum: 1 },
+                        revenue: {
+                            $sum: {
+                                $cond: [
+                                    {
+                                        $and: [
+                                            { $nin: ['$status', ['cancelled', 'refunded']] },
+                                            { $in: ['$paymentDetails.paymentStatus', ['completed', 'partially_refunded']] }
+                                        ]
+                                    },
+                                    { $subtract: ['$total', { $ifNull: ['$refundAmount', 0] }] },
+                                    0
+                                ]
+                            }
+                        }
+                    }
+                },
                 { $sort: { '_id.year': -1, '_id.month': -1 } }
             ]),
             Order.aggregate([
@@ -274,7 +326,12 @@ async function handleOrderStats(req, res) {
         ]);
 
         const totalRevenue = revenueResult.length > 0 ? revenueResult[0].total : 0;
-        const avgOrderValue = totalOrders > 0 ? Math.round(totalRevenue / totalOrders) : 0;
+        const pendingRevenue = pendingRevenueResult.length > 0 ? pendingRevenueResult[0].total : 0;
+        const paidOrders = await Order.countDocuments({
+            status: { $nin: ['cancelled', 'refunded'] },
+            'paymentDetails.paymentStatus': { $in: ['completed', 'partially_refunded'] }
+        });
+        const avgOrderValue = paidOrders > 0 ? Math.round(totalRevenue / paidOrders) : 0;
         const cancellationRate = totalOrders > 0 ? ((cancelledOrders / totalOrders) * 100).toFixed(1) : 0;
         const refundRate = totalOrders > 0 ? ((refundedOrders / totalOrders) * 100).toFixed(1) : 0;
 
@@ -284,7 +341,7 @@ async function handleOrderStats(req, res) {
                 totalOrders, pendingOrders, confirmedOrders, processingOrders,
                 packedOrders, shippedOrders, outForDeliveryOrders, deliveredOrders,
                 cancelledOrders, refundedOrders, returnedOrders, todayOrders, monthOrders,
-                totalRevenue, avgOrderValue, cancellationRate, refundRate,
+                totalRevenue, pendingRevenue, avgOrderValue, cancellationRate, refundRate,
                 ordersByDay, ordersByMonth, revenueByMonth: ordersByMonth,
                 topProducts, topReturned
             }
@@ -395,7 +452,11 @@ router.get('/:id', authenticateToken, async (req, res) => {
 // POST /api/orders – create order
 router.post('/', authenticateToken, validate(schemas.order), async (req, res) => {
     try {
-        const { items, shippingAddress, billingAddress, deliveryMethod, paymentMethod, couponCode, couponDiscount, notes } = req.body;
+        const {
+            items, shippingAddress, billingAddress, deliveryMethod, paymentMethod,
+            couponCode, couponDiscount, giftCardCode, giftCardDiscount,
+            loyaltyPointsRedeemed, loyaltyDiscount, notes
+        } = req.body;
         if (!shippingAddress || !shippingAddress.fullName || !shippingAddress.phone || !shippingAddress.city)
             return res.status(400).json({ success: false, message: 'Shipping address is required' });
 
@@ -463,9 +524,12 @@ router.post('/', authenticateToken, validate(schemas.order), async (req, res) =>
             deliveryFee = 0;
         }
 
-        const discountAmount = couponDiscount || 0;
+        const couponAmount = Math.max(0, Number(couponDiscount) || 0);
+        const giftCardAmount = Math.max(0, Number(giftCardDiscount) || 0);
+        const loyaltyAmount = Math.max(0, Number(loyaltyDiscount) || 0);
         const tax = Math.round(subtotal * 0.0);
-        const total = subtotal + deliveryFee + tax - discountAmount;
+        const discountAmount = Math.min(subtotal + deliveryFee, couponAmount + giftCardAmount + loyaltyAmount);
+        const total = Math.max(0, subtotal + deliveryFee + tax - discountAmount);
         const orderNumber = generateOrderNumber();
 
         // Reserve stock BEFORE the order is saved so stock can never go negative.
@@ -504,7 +568,11 @@ router.post('/', authenticateToken, validate(schemas.order), async (req, res) =>
                 total,
                 paymentMethod: paymentMethod || 'cash',
                 couponCode: couponCode || undefined,
-                couponDiscount: discountAmount || undefined,
+                couponDiscount: couponAmount || 0,
+                giftCardCode: giftCardCode || undefined,
+                giftCardDiscount: giftCardAmount || 0,
+                loyaltyPointsRedeemed: Math.max(0, Number(loyaltyPointsRedeemed) || 0),
+                loyaltyDiscount: loyaltyAmount || 0,
                 discount: discountAmount || 0,
                 status: 'pending',
                 notes: notes || '',
@@ -588,7 +656,7 @@ router.post('/:id/return', authenticateToken, requireAdmin, async (req, res) => 
 // POST /api/orders/admin/bulk – bulk actions
 router.post('/admin/bulk', authenticateToken, requireAdmin, async (req, res) => {
     try {
-        const { orderIds, action, value, note } = req.body;
+        const { orderIds, action, value, note, courier, trackingNumber } = req.body;
         if (!orderIds || !Array.isArray(orderIds) || !orderIds.length || !action)
             return res.status(400).json({ success: false, message: 'orderIds and action required' });
 
@@ -615,13 +683,22 @@ router.post('/admin/bulk', authenticateToken, requireAdmin, async (req, res) => 
                     const user = await User.findById(order.user).select('name email');
                     if (user) sendOrderStatusUpdate(order, user, old).catch(() => {});
                 } else if (action === 'mark-shipped') {
+                    if (!isValidTransition(order.status, 'shipped')) {
+                        results.errors.push({ id, message: `Cannot ship from ${order.status}` }); continue;
+                    }
+                    const old = order.status;
                     order.status = 'shipped';
-                    if (value) order.courier = value;
-                    if (note) order.trackingNumber = note;
-                    order.timeline.push({ status: 'shipped', note: `Marked as shipped${note ? ': ' + note : ''}`, admin: adminName, timestamp: new Date() });
+                    if (value || courier) order.courier = value || courier;
+                    if (note || trackingNumber) order.trackingNumber = note || trackingNumber;
+                    order.timeline.push({ status: 'shipped', note: `Marked as shipped${order.courier ? ' via ' + order.courier : ''}${order.trackingNumber ? ' (Tracking: ' + order.trackingNumber + ')' : ''}`, admin: adminName, timestamp: new Date() });
+                    const user = await User.findById(order.user).select('name email');
+                    if (user) sendOrderStatusUpdate(order, user, old).catch(() => {});
                 } else if (action === 'add-tracking') {
-                    if (value) order.trackingNumber = value;
-                    order.timeline.push({ status: order.status, note: `Tracking updated: ${value || ''}`, admin: adminName, timestamp: new Date() });
+                    const tracking = value || note || trackingNumber || '';
+                    if (!tracking) { results.errors.push({ id, message: 'Tracking number required' }); continue; }
+                    if (courier) order.courier = courier;
+                    order.trackingNumber = tracking;
+                    order.timeline.push({ status: order.status, note: `Tracking updated: ${tracking}${order.courier ? ' via ' + order.courier : ''}`, admin: adminName, timestamp: new Date() });
                 } else if (action === 'cancel') {
                     if (!isValidTransition(order.status, 'cancelled')) {
                         results.errors.push({ id, message: `Cannot cancel ${order.status}` }); continue;
@@ -726,7 +803,7 @@ router.put('/:id/cancel', authenticateToken, async (req, res) => {
 // PUT /api/orders/:id/status – update order status (admin)
 router.put('/:id/status', authenticateToken, requireAdmin, async (req, res) => {
     try {
-        const { status, note, trackingNumber } = req.body;
+        const { status, note, trackingNumber, courier, estDeliveryDate } = req.body;
         const order = await Order.findById(req.params.id);
         if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
         const oldStatus = order.status;
@@ -750,6 +827,8 @@ router.put('/:id/status', authenticateToken, requireAdmin, async (req, res) => {
         }
 
         if (trackingNumber !== undefined) order.trackingNumber = trackingNumber;
+        if (courier !== undefined) order.courier = courier;
+        if (estDeliveryDate !== undefined) order.estDeliveryDate = estDeliveryDate ? new Date(estDeliveryDate) : null;
         if (note !== undefined && !status) {
             order.adminNotes = note;
             order.timeline.push({ status: order.status, note: `Admin note: ${note}`, admin: req.user?.name || req.user?.email || 'admin', timestamp: new Date() });
@@ -830,16 +909,38 @@ router.put('/:id/refund', authenticateToken, requireAdmin, async (req, res) => {
         if (!['approved', 'rejected', 'completed'].includes(refundStatus))
             return res.status(400).json({ success: false, message: 'Invalid refund status' });
 
-        const oldRefundStatus = order.refundStatus;
+        const oldRefundStatus = order.refundStatus || 'none';
+        const allowedRefundTransitions = {
+            none: ['requested', 'approved', 'rejected', 'completed'],
+            requested: ['approved', 'rejected', 'completed'],
+            approved: ['completed', 'rejected'],
+            rejected: ['requested', 'approved', 'completed'],
+            completed: []
+        };
+        if (!allowedRefundTransitions[oldRefundStatus]?.includes(refundStatus)) {
+            return res.status(400).json({ success: false, message: `Cannot change refund from "${oldRefundStatus}" to "${refundStatus}"` });
+        }
+        if (refundStatus === 'completed' && !['delivered', 'returned'].includes(order.status) && !['requested', 'approved'].includes(oldRefundStatus)) {
+            return res.status(400).json({ success: false, message: 'A refund can only be completed after delivery/return or an approved refund request' });
+        }
+        if (order.status === 'cancelled' && refundStatus !== 'rejected') {
+            return res.status(400).json({ success: false, message: 'Cancelled orders cannot be refunded' });
+        }
+
+        const amount = refundAmount === undefined ? order.total : Number(refundAmount);
+        if (!Number.isFinite(amount) || amount <= 0 || amount > order.total) {
+            return res.status(400).json({ success: false, message: 'Invalid refund amount' });
+        }
+
         order.refundStatus = refundStatus;
-        if (refundAmount !== undefined) order.refundAmount = refundAmount;
+        order.refundAmount = amount;
         if (refundStatus === 'approved' || refundStatus === 'completed') {
             order.refundDate = new Date();
             order.paymentDetails.paymentStatus = refundStatus === 'completed' ? 'refunded' : 'partially_refunded';
             if (refundStatus === 'completed') order.status = 'refunded';
-            order.timeline.push({ status: 'refunded', note: `Refund ${refundStatus}${note ? ': ' + note : ''}`, admin: req.user?.name || req.user?.email || 'admin', timestamp: new Date() });
+            order.timeline.push({ status: order.status, note: `Refund ${refundStatus}${note ? ': ' + note : ''}`, admin: req.user?.name || req.user?.email || 'admin', timestamp: new Date() });
 
-            if (oldRefundStatus !== 'completed') {
+            if (refundStatus === 'completed' && oldRefundStatus !== 'completed') {
                 for (const item of order.items) {
                     await restoreOrderStock(item, 'refund', 'Stock restored from refund', order.orderNumber);
                 }

@@ -91,11 +91,40 @@ const orderSchema = Joi.object({
         phone: Joi.string().trim().min(5).max(20).required(),
         address: Joi.string().trim().min(5).max(300).required(),
         city: Joi.string().trim().min(2).max(100).required(),
-        country: Joi.string().trim().min(2).max(100).optional().default('Kenya')
+        email: Joi.string().trim().allow('').optional(),
+        county: Joi.string().trim().allow('').optional(),
+        street: Joi.string().trim().allow('').optional(),
+        apartment: Joi.string().trim().allow('').optional(),
+        postalCode: Joi.string().trim().allow('').optional(),
+        country: Joi.string().trim().min(2).max(100).optional().default('Kenya'),
+        deliveryInstructions: Joi.string().trim().allow('').optional()
     }).required(),
+    billingAddress: Joi.object({
+        fullName: Joi.string().trim().allow('').optional(),
+        phone: Joi.string().trim().allow('').optional(),
+        email: Joi.string().trim().allow('').optional(),
+        county: Joi.string().trim().allow('').optional(),
+        city: Joi.string().trim().allow('').optional(),
+        street: Joi.string().trim().allow('').optional(),
+        apartment: Joi.string().trim().allow('').optional(),
+        postalCode: Joi.string().trim().allow('').optional(),
+        country: Joi.string().trim().allow('').optional()
+    }).optional(),
+    deliveryMethod: Joi.object({
+        type: Joi.string().valid('standard', 'express', 'same-day', 'pickup').optional().default('standard'),
+        label: Joi.string().trim().allow('').optional(),
+        fee: Joi.number().min(0).optional(),
+        estimatedDays: Joi.string().trim().allow('').optional(),
+        provider: Joi.string().trim().allow('').optional()
+    }).optional(),
     paymentMethod: Joi.string().valid('cash', 'mpesa', 'card', 'bank', 'whatsapp').optional().default('cash'),
     discount: Joi.number().min(0).optional().default(0),
     couponCode: Joi.string().trim().allow('').optional(),
+    couponDiscount: Joi.number().min(0).optional().default(0),
+    giftCardCode: Joi.string().trim().allow('').optional(),
+    giftCardDiscount: Joi.number().min(0).optional().default(0),
+    loyaltyPointsRedeemed: Joi.number().min(0).integer().optional().default(0),
+    loyaltyDiscount: Joi.number().min(0).optional().default(0),
     notes: Joi.string().trim().max(500).allow('').optional()
 });
 

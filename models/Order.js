@@ -64,6 +64,10 @@ const orderSchema = new mongoose.Schema({
     discount: { type: Number, default: 0 },
     couponCode: { type: String, default: '' },
     couponDiscount: { type: Number, default: 0 },
+    giftCardCode: { type: String, default: '' },
+    giftCardDiscount: { type: Number, default: 0 },
+    loyaltyPointsRedeemed: { type: Number, default: 0 },
+    loyaltyDiscount: { type: Number, default: 0 },
     total: { type: Number, default: 0 },
     paymentMethod: { type: String, default: 'cash' },
     paymentDetails: {
