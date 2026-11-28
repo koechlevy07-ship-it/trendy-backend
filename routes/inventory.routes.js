@@ -179,6 +179,25 @@ router.get('/export', authenticateToken, requireAdmin, async (req, res) => {
     } catch (err) { res.status(500).json({ success: false, message: 'Export failed' }); }
 });
 
+// DELETE /api/inventory/orphans – remove inventory rows whose product no longer exists (admin)
+router.delete('/orphans', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+        const rows = await Inventory.find({}, { product: 1 }).lean();
+        const orphanIds = [];
+        for (const row of rows) {
+            if (!row.product || !(await Product.exists({ _id: row.product }))) orphanIds.push(row._id);
+        }
+        if (!orphanIds.length) {
+            return res.json({ success: true, deleted: 0, message: 'No orphan inventory records found' });
+        }
+        await Inventory.deleteMany({ _id: { $in: orphanIds } });
+        res.json({ success: true, deleted: orphanIds.length, ids: orphanIds, message: `Deleted ${orphanIds.length} orphan inventory record(s)` });
+    } catch (err) {
+        console.error('DELETE /inventory/orphans error:', err);
+        res.status(500).json({ success: false, message: 'Failed to clean orphan inventory' });
+    }
+});
+
 // GET /api/inventory/:productId – single product inventory
 router.get('/:productId', authenticateToken, requireAdmin, async (req, res) => {
     try {

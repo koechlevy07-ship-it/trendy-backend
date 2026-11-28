@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const Product = require('../models/Product');
 const Category = require('../models/Category');
+const Inventory = require('../models/Inventory');
 const Review = require('../models/Review');
 const cloudinary = require('cloudinary').v2;
 const multer = require('multer');
@@ -685,6 +686,7 @@ router.delete('/:id', authenticateToken, requireAdmin, async (req, res) => {
     try {
         const product = await Product.findByIdAndDelete(req.params.id);
         if (!product) return res.status(404).json({ success: false, message: 'Product not found' });
+        await Inventory.deleteMany({ product: req.params.id });
         const allImages = [product.thumbnail, ...(product.images || []), ...(product.gallery || []), ...(product.images360 || [])].filter(Boolean);
         deleteCloudinaryImages(allImages);
         clearProductCache();
