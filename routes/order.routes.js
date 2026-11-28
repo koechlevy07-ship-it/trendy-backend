@@ -273,8 +273,14 @@ async function handleOrderStats(req, res) {
                                 $cond: [
                                     {
                                         $and: [
-                                            { $nin: ['$status', ['cancelled', 'refunded']] },
-                                            { $in: ['$paymentDetails.paymentStatus', ['completed', 'partially_refunded']] }
+                                            { $ne: ['$status', 'cancelled'] },
+                                            { $ne: ['$status', 'refunded'] },
+                                            {
+                                                $or: [
+                                                    { $eq: ['$paymentDetails.paymentStatus', 'completed'] },
+                                                    { $eq: ['$paymentDetails.paymentStatus', 'partially_refunded'] }
+                                                ]
+                                            }
                                         ]
                                     },
                                     { $subtract: ['$total', { $ifNull: ['$refundAmount', 0] }] },
@@ -296,8 +302,14 @@ async function handleOrderStats(req, res) {
                                 $cond: [
                                     {
                                         $and: [
-                                            { $nin: ['$status', ['cancelled', 'refunded']] },
-                                            { $in: ['$paymentDetails.paymentStatus', ['completed', 'partially_refunded']] }
+                                            { $ne: ['$status', 'cancelled'] },
+                                            { $ne: ['$status', 'refunded'] },
+                                            {
+                                                $or: [
+                                                    { $eq: ['$paymentDetails.paymentStatus', 'completed'] },
+                                                    { $eq: ['$paymentDetails.paymentStatus', 'partially_refunded'] }
+                                                ]
+                                            }
                                         ]
                                     },
                                     { $subtract: ['$total', { $ifNull: ['$refundAmount', 0] }] },
