@@ -1001,6 +1001,22 @@ router.put('/:id', authenticateToken, requireAdmin, async (req, res) => {
     }
 });
 
+// DELETE /api/orders/:id – permanently delete a terminal order (admin)
+router.delete('/:id', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+        const order = await Order.findById(req.params.id);
+        if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+        if (!['cancelled', 'refunded'].includes(order.status)) {
+            return res.status(400).json({ success: false, message: 'Only cancelled or refunded orders can be deleted' });
+        }
+        await Order.deleteOne({ _id: order._id });
+        res.json({ success: true, message: 'Order deleted', data: { id: order._id, orderNumber: order.orderNumber } });
+    } catch (err) {
+        console.error('DELETE /orders/:id error:', err);
+        res.status(500).json({ success: false, message: 'Internal server error' });
+    }
+});
+
 // ============================================================
 // M-Pesa Payment Routes
 // ============================================================
