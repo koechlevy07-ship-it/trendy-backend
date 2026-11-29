@@ -10,7 +10,7 @@ const transporter = nodemailer.createTransport({
 });
 
 const STORE_NAME = 'Trendy Wardrobe';
-const STORE_URL = 'https://trendywardrobe.co.ke';
+const STORE_URL = 'https://www.trendywardrobe.co.ke';
 
 async function generateInvoicePDF(invoice) {
     return `${STORE_URL}/invoices/${invoice.invoiceNumber}.pdf`;
