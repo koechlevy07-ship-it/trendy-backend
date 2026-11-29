@@ -26,7 +26,39 @@ console.log('[INFO] Environment variables validated.');
 
 app.use(helmet());
 
+// Frontend origins may be supplied by the host (Render, cPanel/DirectAdmin, etc.).
+// FRONTEND_URL / CLIENT_URL are optional so existing deployments keep working.
+function configuredFrontendOrigins() {
+  const values = [
+    process.env.FRONTEND_URL,
+    process.env.CLIENT_URL,
+    process.env.NEXT_PUBLIC_FRONTEND_URL,
+  ].filter(Boolean);
+
+  const origins = [];
+  for (const value of values) {
+    try {
+      const url = new URL(value);
+      if (!['http:', 'https:'].includes(url.protocol)) continue;
+
+      origins.push(url.origin);
+
+      // Accept both apex and www variants without inventing a wildcard rule.
+      const bareHost = url.hostname.replace(/^www\./i, '');
+      if (bareHost) {
+        origins.push(`${url.protocol}//${bareHost}`);
+        origins.push(`${url.protocol}//www.${bareHost}`);
+      }
+    } catch (error) {
+      console.warn(`[WARN] Ignoring invalid frontend origin: ${value}`);
+    }
+  }
+
+  return [...new Set(origins)];
+}
+
 const ALLOWED_ORIGINS = [
+  ...configuredFrontendOrigins(),
   'https://trendy-frontend-ashen.vercel.app',
   /\.vercel\.app$/,
   /^http:\/\/localhost:\d+$/,
