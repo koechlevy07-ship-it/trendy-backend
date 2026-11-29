@@ -11,7 +11,7 @@ const transporter = nodemailer.createTransport({
 
 const ADMIN_EMAIL = process.env.ADMIN_EMAIL || 'admin@trendywardrobe.com';
 const STORE_NAME = 'Trendy Wardrobe';
-const STORE_URL = 'https://trendy-frontend-ashen.vercel.app';
+const STORE_URL = 'https://trendywardrobe.co.ke';
 const STORE_PHONE = '+254 728 985 417';
 const STORE_WHATSAPP = 'https://wa.me/254728985417';
 
@@ -251,7 +251,7 @@ async function sendAdminNewOrder(order, user) {
         </table>
 
         <div style="text-align:center;margin-top:16px;">
-            <a href="https://trendy-frontend-ashen.vercel.app/admin" style="display:inline-block;background:#1a1a1a;color:#C8A35A;padding:12px 32px;border-radius:6px;text-decoration:none;font-size:13px;font-weight:700;letter-spacing:1px;">VIEW IN DASHBOARD</a>
+            <a href="https://trendywardrobe.co.ke/admin" style="display:inline-block;background:#1a1a1a;color:#C8A35A;padding:12px 32px;border-radius:6px;text-decoration:none;font-size:13px;font-weight:700;letter-spacing:1px;">VIEW IN DASHBOARD</a>
         </div>
     `);
 
@@ -317,7 +317,7 @@ async function sendAdminNewContact({ name, email, phone, subject, message }) {
         </div>
 
         <div style="text-align:center;margin-top:16px;">
-            <a href="https://trendy-frontend-ashen.vercel.app/admin" style="display:inline-block;background:#1a1a1a;color:#C8A35A;padding:12px 32px;border-radius:6px;text-decoration:none;font-size:13px;font-weight:700;letter-spacing:1px;">VIEW IN DASHBOARD</a>
+            <a href="https://trendywardrobe.co.ke/admin" style="display:inline-block;background:#1a1a1a;color:#C8A35A;padding:12px 32px;border-radius:6px;text-decoration:none;font-size:13px;font-weight:700;letter-spacing:1px;">VIEW IN DASHBOARD</a>
         </div>
     `);
 

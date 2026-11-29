@@ -4,7 +4,7 @@ const Settings = require('../models/Settings');
 const Product = require('../models/Product');
 const { authenticateToken, requireAdmin } = require('../middleware/auth');
 
-const DEFAULT_BASE_URL = 'https://trendy-frontend-ashen.vercel.app';
+const DEFAULT_BASE_URL = 'https://trendywardrobe.co.ke';
 
 function xmlEscape(str) {
     return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');

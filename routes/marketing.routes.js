@@ -41,7 +41,7 @@ async function processCampaign(campaignId) {
                     .replace(/\{\{firstName\}\}/gi, sub.firstName || '')
                     .replace(/\{\{lastName\}\}/gi, sub.lastName || '')
                     .replace(/\{\{email\}\}/gi, sub.email || '')
-                    .replace(/\{\{unsubscribeUrl\}\}/gi, `${process.env.FRONTEND_URL || 'https://trendy-frontend-ashen.vercel.app'}/unsubscribe?email=${encodeURIComponent(sub.email)}`);
+                    .replace(/\{\{unsubscribeUrl\}\}/gi, `${process.env.FRONTEND_URL || 'https://trendywardrobe.co.ke'}/unsubscribe?email=${encodeURIComponent(sub.email)}`);
 
                 await sendBulkEmail({
                     to: sub.email,

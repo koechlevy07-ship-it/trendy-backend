@@ -59,6 +59,8 @@ function configuredFrontendOrigins() {
 
 const ALLOWED_ORIGINS = [
   ...configuredFrontendOrigins(),
+  'https://trendywardrobe.co.ke',
+  'https://www.trendywardrobe.co.ke',
   'https://trendy-frontend-ashen.vercel.app',
   /\.vercel\.app$/,
   /^http:\/\/localhost:\d+$/,
