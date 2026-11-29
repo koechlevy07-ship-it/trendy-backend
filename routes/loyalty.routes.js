@@ -95,9 +95,7 @@ async function getUserTierProgress(user) {
 // GET /api/loyalty/profile - Get customer's loyalty profile
 router.get('/profile', authenticateToken, async (req, res) => {
     try {
-        const user = await User.findById(req.user.id)
-            .populate('achievements')
-            .lean();
+        const user = await User.findById(req.user.id).lean();
         
         if (!user) {
             return res.status(404).json({ success: false, message: 'User not found' });
