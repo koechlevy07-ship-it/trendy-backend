@@ -22,6 +22,17 @@ const notificationPrefSchema = new mongoose.Schema({
     newsletter: { type: Boolean, default: false }
 }, { _id: false });
 
+const loyaltySchema = new mongoose.Schema({
+    currentPoints: { type: Number, default: 0 },
+    lifetimePoints: { type: Number, default: 0 },
+    redeemedPoints: { type: Number, default: 0 },
+    currentTier: { type: String, default: 'bronze' },
+    referralCode: { type: String, default: '' },
+    totalReferrals: { type: Number, default: 0 },
+    successfulReferrals: { type: Number, default: 0 },
+    referralRewardsEarned: { type: Number, default: 0 }
+}, { _id: false });
+
 const userSchema = new mongoose.Schema({
     name: { type: String, required: true, trim: true },
     email: { type: String, required: true, unique: true, lowercase: true, trim: true },
@@ -55,7 +66,8 @@ const userSchema = new mongoose.Schema({
     twoFactorMethod: { type: String, enum: ['totp', 'sms', ''], default: '' },
     twoFactorSecret: { type: String, default: '' },
     twoFactorTempSecret: { type: String, default: '' },
-    twoFactorTempExpiry: { type: Date, default: null }
+    twoFactorTempExpiry: { type: Date, default: null },
+    loyalty: { type: loyaltySchema, default: () => ({}) }
 }, { timestamps: true });
 
 userSchema.index({ email: 1 });

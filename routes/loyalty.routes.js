@@ -7,11 +7,44 @@ const Order = require('../models/Order');
 const Review = require('../models/Review');
 const Coupon = require('../models/Coupon');
 
+const DEFAULT_TIER = Object.freeze({
+    name: 'Bronze',
+    key: 'bronze',
+    displayOrder: 0,
+    minPoints: 0,
+    maxPoints: null,
+    badge: '',
+    badgeColor: '#C8A35A',
+    badgeIcon: 'fas fa-crown',
+    benefits: {
+        discountPercentage: 0,
+        freeShipping: false,
+        earlyAccess: false,
+        birthdayReward: 0,
+        anniversaryReward: 0,
+        prioritySupport: false,
+        exclusiveProducts: false,
+        personalShopper: false
+    },
+    color: '#C8A35A',
+    gradient: '',
+    isActive: true
+});
+
+function toPlainTier(tier) {
+    const base = { ...DEFAULT_TIER, benefits: { ...DEFAULT_TIER.benefits } };
+    if (!tier) return base;
+    const plain = typeof tier.toObject === 'function' ? tier.toObject() : { ...tier };
+    return { ...base, ...plain, benefits: { ...base.benefits, ...(plain.benefits || {}) } };
+}
+
 // Helper: Get or create user's referral code
 async function getOrCreateReferralCode(userId) {
     const user = await User.findById(userId);
+    if (!user) throw new Error('User not found');
+    if (!user.loyalty) user.loyalty = {};
     if (!user.loyalty.referralCode) {
-        const code = 'TW' + user.customerId?.slice(-4).toUpperCase() + Math.random().toString(36).substring(2, 6).toUpperCase();
+        const code = 'TW' + (user.customerId?.slice(-4).toUpperCase() || 'USER') + Math.random().toString(36).substring(2, 6).toUpperCase();
         user.loyalty.referralCode = code;
         await user.save();
     }
@@ -29,28 +62,31 @@ async function getLoyaltySettings() {
 
 // Helper: Get user's current tier and progress
 async function getUserTierProgress(user) {
-    const tiers = await LoyaltyTier.find({ isActive: true }).sort({ displayOrder: 1 });
+    const storedTiers = await LoyaltyTier.find({ isActive: true }).sort({ displayOrder: 1 }).lean();
+    const tiers = storedTiers.length ? storedTiers.map(toPlainTier) : [toPlainTier(DEFAULT_TIER)];
     const currentPoints = user.loyalty?.currentPoints || 0;
-    const lifetimePoints = user.loyalty?.lifetimePoints || 0;
-    
-    let currentTier = tiers.find(t => t.key === (user.loyalty?.currentTier || 'bronze')) || tiers[0];
+    const currentTierKey = user.loyalty?.currentTier || 'bronze';
+
+    let currentTier = tiers.find(t => t.key === currentTierKey) || tiers[0];
     let nextTier = null;
     let progress = 0;
-    
+
     for (let i = 0; i < tiers.length; i++) {
         if (tiers[i].key === currentTier.key && i < tiers.length - 1) {
             nextTier = tiers[i + 1];
-            const minPoints = currentTier.minPoints;
-            const maxPoints = nextTier.minPoints;
-            progress = maxPoints > minPoints ? Math.min(100, Math.round(((currentPoints - minPoints) / (maxPoints - minPoints)) * 100)) : 100;
+            const minPoints = currentTier.minPoints || 0;
+            const maxPoints = nextTier.minPoints || 0;
+            progress = maxPoints > minPoints
+                ? Math.min(100, Math.max(0, Math.round(((currentPoints - minPoints) / (maxPoints - minPoints)) * 100)))
+                : 100;
             break;
         }
     }
-    
+
     if (!nextTier) {
         progress = 100;
     }
-    
+
     return { currentTier, nextTier, progress, tiers };
 }
 
@@ -232,6 +268,11 @@ router.post('/redeem', authenticateToken, async (req, res) => {
 
         const user = await User.findById(req.user.id);
         const reward = await LoyaltyReward.findById(rewardId);
+
+        if (!user) {
+            return res.status(404).json({ success: false, message: 'User not found' });
+        }
+        if (!user.loyalty) user.loyalty = {};
 
         if (!reward) {
             return res.status(404).json({ success: false, message: 'Reward not found' });
@@ -462,6 +503,12 @@ router.post('/referrals/complete', authenticateToken, async (req, res) => {
         const settings = await getLoyaltySettings();
         const referrer = await User.findById(referral.referrer);
         const referee = await User.findById(userId);
+
+        if (!referrer || !referee) {
+            return res.status(404).json({ success: false, message: 'Referral user not found' });
+        }
+        if (!referrer.loyalty) referrer.loyalty = {};
+        if (!referee.loyalty) referee.loyalty = {};
 
         // Award points to referrer
         if (!referral.referrerPointsAwarded) {
@@ -743,6 +790,7 @@ router.post('/admin/loyalty/adjust-points', authenticateToken, requireAdmin, asy
         if (!user) {
             return res.status(404).json({ success: false, message: 'User not found' });
         }
+        if (!user.loyalty) user.loyalty = {};
 
         const currentPoints = user.loyalty?.currentPoints || 0;
         const newPoints = Math.max(0, currentPoints + points);

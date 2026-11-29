@@ -1517,6 +1517,7 @@ async function awardLoyaltyPoints(session) {
     try {
         const user = await User.findById(session.userId);
         if (!user) return;
+        if (!user.loyalty) user.loyalty = {};
         
         const pointsEarned = Math.floor(session.subtotal / 100); // 1 point per 100 KSH
         
