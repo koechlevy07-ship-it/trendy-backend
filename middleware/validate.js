@@ -51,6 +51,13 @@ const productSchema = Joi.object({
         hex: Joi.string().trim().allow(''),
         image: Joi.string().trim().allow('')
     })).optional(),
+    variants: Joi.array().items(Joi.object({
+        size: Joi.string().trim().allow('').max(50).optional(),
+        color: Joi.string().trim().allow('').max(50).optional(),
+        sku: Joi.string().trim().allow('').max(80).optional(),
+        stock: Joi.number().min(0).integer().optional(),
+        priceOverride: Joi.number().min(0).optional().allow(null, '')
+    })).max(200).optional(),
     specifications: Joi.array().items(Joi.object({
         key: Joi.string().trim().allow(''),
         value: Joi.string().trim().allow('')

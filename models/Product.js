@@ -5,6 +5,14 @@ const specificationSchema = new mongoose.Schema({
     value: { type: String, trim: true }
 }, { _id: false });
 
+const variantSchema = new mongoose.Schema({
+    size: { type: String, default: '', trim: true },
+    color: { type: String, default: '', trim: true },
+    sku: { type: String, default: '', trim: true },
+    stock: { type: Number, default: 0, min: 0 },
+    priceOverride: { type: Number, default: null, min: 0 }
+}, { _id: true });
+
 const productSchema = new mongoose.Schema({
     name: {
         type: String,
@@ -108,6 +116,11 @@ const productSchema = new mongoose.Schema({
             hex: { type: String, trim: true },
             image: { type: String, default: '' }
         }],
+        default: []
+    },
+    // Per size/color stock. Products without variants use the top-level stock field.
+    variants: {
+        type: [variantSchema],
         default: []
     },
     specifications: {

@@ -4,6 +4,7 @@ const Cart = require('../models/Cart');
 const Product = require('../models/Product');
 const Coupon = require('../models/Coupon');
 const { authenticateToken } = require('../middleware/auth');
+const { variantStock, hasVariants } = require('../utils/variantStock');
 
 function getEffectiveStock(product) {
     if (product.stock > 0) return product.stock;
@@ -12,12 +13,23 @@ function getEffectiveStock(product) {
     return 0;
 }
 
+function stockFor(product, size, color) {
+    // Per-variant products require a chosen option. Without one we cannot
+    // know which variant to reserve, so the item is treated as unavailable.
+    if (hasVariants(product)) {
+        const variant = variantStock(product, size, color);
+        return variant === null ? 0 : variant;
+    }
+    return getEffectiveStock(product);
+}
+
 // Helper: refresh cart items with live product data
 async function refreshCartItems(cart) {
     const updated = [];
     for (const item of cart.items) {
         const product = await Product.findById(item.productId);
         if (product) {
+            const available = stockFor(product, item.size, item.color);
             updated.push({
                 ...item.toObject(),
                 price: product.price,
@@ -27,8 +39,8 @@ async function refreshCartItems(cart) {
                 brand: product.brand || '',
                 category: product.category || '',
                 sku: product.sku || '',
-                inStock: getEffectiveStock(product) > 0,
-                stock: getEffectiveStock(product),
+                inStock: available > 0,
+                stock: available,
                 deliveryEstimate: product.deliveryEstimate || '2-5 business days',
                 material: product.material || ''
             });
@@ -96,7 +108,8 @@ router.post('/', authenticateToken, async (req, res) => {
         const { productId, quantity, size, color } = req.body;
         const product = await Product.findById(productId);
         if (!product) return res.status(404).json({ success: false, message: 'Product not found' });
-        if (getEffectiveStock(product) < (quantity || 1)) return res.status(400).json({ success: false, message: 'Not enough stock' });
+        const available = stockFor(product, size, color);
+        if (available < (quantity || 1)) return res.status(400).json({ success: false, message: 'Not enough stock' });
 
         let cart = await Cart.findOne({ userId: req.user._id });
         if (!cart) {
@@ -111,7 +124,7 @@ router.post('/', authenticateToken, async (req, res) => {
 
         if (existing) {
             existing.quantity += quantity || 1;
-            if (getEffectiveStock(product) < existing.quantity) {
+            if (available < existing.quantity) {
                 return res.status(400).json({ success: false, message: 'Not enough stock' });
             }
             existing.savedForLater = false;
@@ -149,7 +162,7 @@ router.put('/:itemId', authenticateToken, async (req, res) => {
         if (!item) return res.status(404).json({ success: false, message: 'Item not found' });
 
         const product = await Product.findById(item.productId);
-        if (product && getEffectiveStock(product) < quantity) {
+        if (product && stockFor(product, item.size, item.color) < quantity) {
             return res.status(400).json({ success: false, message: 'Not enough stock' });
         }
 
@@ -356,7 +369,7 @@ router.post('/validate-stock', authenticateToken, async (req, res) => {
                 issues.push({ itemId: item._id, name: item.name, issue: 'Product no longer exists' });
                 continue;
             }
-            const available = getEffectiveStock(product);
+            const available = stockFor(product, item.size, item.color);
             if (available < 1) {
                 issues.push({ itemId: item._id, name: item.name, issue: 'Out of stock', stock: 0 });
                 continue;
@@ -397,7 +410,7 @@ router.post('/sync', authenticateToken, async (req, res) => {
 
         for (const incoming of items) {
             const product = await Product.findById(incoming.productId || incoming.id);
-            if (!product || getEffectiveStock(product) < 1) continue;
+            if (!product || stockFor(product, incoming.size, incoming.color) < 1) continue;
 
             const existing = cart.items.find(i =>
                 i.productId.toString() === (incoming.productId || incoming.id) &&
@@ -407,14 +420,14 @@ router.post('/sync', authenticateToken, async (req, res) => {
             );
 
             if (existing) {
-                existing.quantity = Math.min(existing.quantity + (incoming.quantity || 1), getEffectiveStock(product));
+                existing.quantity = Math.min(existing.quantity + (incoming.quantity || 1), stockFor(product, incoming.size, incoming.color));
             } else {
                 cart.items.push({
                     productId: product._id,
                     name: product.name,
                     price: product.price,
                     originalPrice: product.originalPrice || 0,
-                    quantity: Math.min(incoming.quantity || 1, getEffectiveStock(product)),
+                    quantity: Math.min(incoming.quantity || 1, stockFor(product, incoming.size, incoming.color)),
                     size: incoming.size || '',
                     color: incoming.color || '',
                     image: product.images?.[0] || '',

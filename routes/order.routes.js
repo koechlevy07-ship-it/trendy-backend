@@ -9,6 +9,7 @@ const { authenticateToken, requireAdmin } = require('../middleware/auth');
 const { validate, schemas } = require('../middleware/validate');
 const { sendOrderConfirmation, sendAdminNewOrder, sendOrderStatusUpdate } = require('../services/emailService');
 const { processMpesaPayment, verifyMpesaPayment } = require('../services/paymentService');
+const { variantStock, findVariant, hasVariants } = require('../utils/variantStock');
 
 function escapeRegex(str) { return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 
@@ -17,6 +18,16 @@ function getEffectiveStock(product) {
     if (product.limitedAvailable && product.limitedPieces > 0) return product.limitedPieces;
     if (product.preOrder) return 999;
     return 0;
+}
+
+function stockFor(product, size, color) {
+    // Per-variant products require a chosen option. Without one we cannot
+    // know which variant to reserve, so the item is treated as unavailable.
+    if (hasVariants(product)) {
+        const variant = variantStock(product, size, color);
+        return variant === null ? 0 : variant;
+    }
+    return getEffectiveStock(product);
 }
 
 async function logInventoryChange(productId, qty, type, reason, ref = '') {
@@ -42,7 +53,33 @@ async function logInventoryChange(productId, qty, type, reason, ref = '') {
 
 // Atomically deduct stock so it can never go negative. Returns false if there
 // is not enough stock left (e.g. a concurrent order took it first).
-async function applyStockDeduction({ productId, qty, limited }) {
+async function applyStockDeduction({ productId, qty, limited, size, color }) {
+    if (size || color) {
+        // Atomic per-variant deduction. The product-level stock is kept in sync.
+        const exact = value => new RegExp('^' + String(value == null ? '' : value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i');
+        const updated = await Product.findOneAndUpdate(
+            {
+                _id: productId,
+                variants: {
+                    $elemMatch: {
+                        size: exact(size),
+                        color: exact(color),
+                        stock: { $gte: qty }
+                    }
+                }
+            },
+            { $inc: { 'variants.$.stock': -qty, stock: -qty, totalSold: qty } },
+            { new: true }
+        );
+        if (!updated) return false;
+        const variant = findVariant(updated, size, color);
+        if (variant && variant.stock <= 0 && !updated.preOrder && !updated.limitedAvailable) {
+            await Product.findByIdAndUpdate(productId, { $set: { inStock: false, soldOut: true } });
+        } else {
+            await Product.findByIdAndUpdate(productId, { $set: { inStock: true, soldOut: false } });
+        }
+        return true;
+    }
     if (limited) {
         const updated = await Product.findOneAndUpdate(
             { _id: productId, limitedPieces: { $gte: qty } },
@@ -72,7 +109,22 @@ async function applyStockDeduction({ productId, qty, limited }) {
 }
 
 // Restore a deduction that must be rolled back (order creation failed).
-async function restoreStockDeduction({ productId, qty, limited }, ref = '') {
+async function restoreStockDeduction({ productId, qty, limited, size, color }, ref = '') {
+    if (size || color) {
+        const exact = value => new RegExp('^' + String(value == null ? '' : value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i');
+        await Product.updateOne(
+            {
+                _id: productId,
+                variants: { $elemMatch: { size: exact(size), color: exact(color) } }
+            },
+            {
+                $inc: { 'variants.$.stock': qty, stock: qty, totalSold: -qty },
+                $set: { inStock: true, soldOut: false }
+            }
+        );
+        await logInventoryChange(productId, qty, 'cancel', 'Order placement rolled back', ref);
+        return;
+    }
     if (limited) {
         await Product.findByIdAndUpdate(productId, {
             $inc: { limitedPieces: qty },
@@ -90,6 +142,18 @@ async function restoreStockDeduction({ productId, qty, limited }, ref = '') {
 // Restore stock for a cancelled/returned/refunded order line.
 async function restoreOrderStock(item, type, reason, ref = '') {
     const product = await Product.findById(item.productId).lean();
+    const variant = product ? findVariant(product, item.size, item.color) : null;
+    if (variant && variant._id) {
+        await Product.updateOne(
+            { _id: item.productId, 'variants._id': variant._id },
+            {
+                $inc: { 'variants.$.stock': item.quantity, stock: item.quantity, totalSold: -item.quantity },
+                $set: { inStock: true, soldOut: false }
+            }
+        );
+        await logInventoryChange(item.productId, item.quantity, type, reason, ref);
+        return;
+    }
     if (product && (product.limitedAvailable || product.limitedPieces > 0)) {
         await Product.findByIdAndUpdate(item.productId, {
             $inc: { limitedPieces: item.quantity },
@@ -481,12 +545,18 @@ router.post('/', authenticateToken, validate(schemas.order), async (req, res) =>
             if (!product) return res.status(400).json({ success: false, message: `Product not found: ${item.productId || item.id}` });
             const qty = item.quantity || 1;
 
-            const available = getEffectiveStock(product);
+            const available = stockFor(product, item.size, item.color);
             if (available < qty) {
                 return res.status(400).json({ success: false, message: `Insufficient stock for "${product.name}". Available: ${available}, requested: ${qty}` });
             }
             if (!product.preOrder) {
-                stockUpdates.push({ productId: product._id, qty, limited: !!product.limitedAvailable });
+                stockUpdates.push({
+                    productId: product._id,
+                    qty,
+                    limited: !!product.limitedAvailable,
+                    size: hasVariants(product) ? (item.size || '') : '',
+                    color: hasVariants(product) ? (item.color || '') : ''
+                });
             }
 
             const price = product.price;
