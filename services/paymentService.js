@@ -254,15 +254,19 @@ async function createStripeCustomer(email, name, metadata) {
     }
 }
 
-async function processStripeRefund(paymentIntentId, amount = null, reason = 'requested_by_customer') {
+async function processStripeRefund(paymentIntentId, amount = null, reason = 'requested_by_customer', options = {}) {
     try {
         const stripeInstance = getStripe();
-        const refund = await stripeInstance.refunds.create({
+        const params = {
             payment_intent: paymentIntentId,
             amount: amount ? Math.round(amount * 100) : undefined,
             reason
-        });
-        
+        };
+        const requestOptions = options.idempotencyKey
+            ? { idempotencyKey: String(options.idempotencyKey) }
+            : undefined;
+        const refund = await stripeInstance.refunds.create(params, requestOptions);
+
         return {
             success: true,
             refundId: refund.id,

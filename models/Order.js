@@ -20,7 +20,87 @@ const orderItemSchema = new mongoose.Schema({
     color: { type: String, default: '' },
     sku: { type: String, default: '' },
     brand: { type: String, default: '' },
-    category: { type: String, default: '' }
+    category: { type: String, default: '' },
+    // Stable per-line identity captured when the order is created. Required for
+    // idempotent stock release; legacy orders (empty lineId) are never auto-released.
+    lineId: { type: String, default: '' },
+    // Snapshot of the exact variant this line reserved, so later product edits
+    // cannot make restoration ambiguous.
+    variantId: { type: String, default: '' },
+    variantKey: { type: String, default: '' },
+    variantSku: { type: String, default: '' },
+    // Whether this line reserved limitedPieces rather than regular stock.
+    limited: { type: Boolean, default: false }
+}, { _id: false });
+
+const stockRestorationLineSchema = new mongoose.Schema({
+    lineId: { type: String, default: '' },
+    productId: { type: mongoose.Schema.Types.ObjectId, ref: 'Product' },
+    variantId: { type: String, default: '' },
+    variantKey: { type: String, default: '' },
+    quantity: { type: Number, default: 0, min: 0 },
+    limited: { type: Boolean, default: false },
+    status: {
+        type: String,
+        enum: ['pending', 'restoring', 'restored', 'needs_review', 'not_applicable'],
+        default: 'pending'
+    },
+    restoredAt: Date,
+    note: { type: String, default: '' }
+}, { _id: false });
+
+const stockRestorationSchema = new mongoose.Schema({
+    state: {
+        type: String,
+        enum: ['none', 'in_progress', 'complete', 'partial_blocked', 'legacy_unverified'],
+        default: 'none'
+    },
+    claimToken: { type: String, default: '' },
+    claimedAt: Date,
+    completedAt: Date,
+    reason: { type: String, default: '' },
+    lines: { type: [stockRestorationLineSchema], default: [] }
+}, { _id: false });
+
+const refundRequestSchema = new mongoose.Schema({
+    refundId: { type: String, default: '' },
+    amount: { type: Number, default: 0, min: 0 },
+    reason: { type: String, default: '' },
+    state: {
+        type: String,
+        enum: ['requested', 'approved', 'processing', 'settled', 'failed', 'cancelled', 'manual_required'],
+        default: 'requested'
+    },
+    provider: { type: String, default: '' },
+    providerRefundId: { type: String, default: '' },
+    idempotencyKey: { type: String, default: '' },
+    evidence: {
+        source: { type: String, default: '' },
+        reference: { type: String, default: '' },
+        providerStatus: { type: String, default: '' },
+        capturedAt: Date
+    },
+    requestedBy: { type: String, default: '' },
+    approvedBy: { type: String, default: '' },
+    approvedAt: Date,
+    settledBy: { type: String, default: '' },
+    settledAt: Date,
+    note: { type: String, default: '' }
+}, { _id: true });
+
+// At-most-once settlement guard. A claim is taken before any provider call so
+// two concurrent admins cannot settle the same refund twice.
+const refundSettlementSchema = new mongoose.Schema({
+    state: {
+        type: String,
+        enum: ['none', 'processing', 'settled', 'needs_review'],
+        default: 'none'
+    },
+    claimToken: { type: String, default: '' },
+    claimedAt: Date,
+    completedAt: Date,
+    idempotencyKey: { type: String, default: '' },
+    method: { type: String, default: '' }
 }, { _id: false });
 
 const orderSchema = new mongoose.Schema({
@@ -79,6 +159,10 @@ const orderSchema = new mongoose.Schema({
             enum: ['pending', 'completed', 'failed', 'refunded', 'partially_refunded'],
             default: 'pending'
         },
+        // Sum of settlements that have trusted evidence. Only this amount may
+        // drive paymentStatus and the refunded order status.
+        refundedAmount: { type: Number, default: 0, min: 0 },
+        refundRequests: { type: [refundRequestSchema], default: [] },
         providerResponse: { type: mongoose.Schema.Types.Mixed }
     },
     status: {
@@ -103,7 +187,11 @@ const orderSchema = new mongoose.Schema({
     cancelReason: { type: String, default: '' },
     returnReason: { type: String, default: '' },
     returnDate: { type: Date },
-    invoiceUrl: { type: String, default: '' }
+    invoiceUrl: { type: String, default: '' },
+    // Durable, idempotent stock-release ledger. See services/stockRelease.js.
+    stockRestoration: { type: stockRestorationSchema, default: () => ({}) },
+    // Durable refund-settlement guard. See services/refundService.js.
+    refundSettlement: { type: refundSettlementSchema, default: () => ({}) }
 }, { timestamps: true });
 
 orderSchema.index({ user: 1, createdAt: -1 });
@@ -111,6 +199,9 @@ orderSchema.index({ status: 1 });
 orderSchema.index({ orderNumber: 1 });
 orderSchema.index({ createdAt: -1 });
 orderSchema.index({ 'paymentDetails.paymentStatus': 1 });
+orderSchema.index({ 'stockRestoration.state': 1 });
+orderSchema.index({ 'stockRestoration.claimToken': 1 });
+orderSchema.index({ 'refundSettlement.state': 1 });
 orderSchema.index({ 'shippingAddress.fullName': 'text', email: 'text', orderNumber: 'text' });
 
 module.exports = mongoose.model('Order', orderSchema);

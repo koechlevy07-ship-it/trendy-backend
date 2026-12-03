@@ -10,6 +10,7 @@ const uploadMemory = multer({ storage: multer.memoryStorage(), limits: { fileSiz
 const { authenticateToken, requireAdmin } = require('../middleware/auth');
 const { validate, schemas } = require('../middleware/validate');
 const { remember, invalidate } = require('../utils/cache');
+const { sanitizeVariants, variantsTotal } = require('../utils/variantStock');
 function escapeRegex(str) { return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 
 const PRODUCT_TTL = 60 * 1000;
@@ -377,7 +378,7 @@ router.post('/', authenticateToken, requireAdmin, validate(schemas.product), asy
         const {
             name, slug, description, shortDescription, price, originalPrice, stock, stockThreshold,
             sku, brand, material, category, gender, thumbnail, images, gallery, images360,
-            sizes, colors, colorSwatches, specifications, tags, relatedProducts,
+            sizes, colors, colorSwatches, variants, specifications, tags, relatedProducts,
             limitedPieces, limitedAvailable, preOrder, soldOut, deliveryEstimate, featured, isNewArrival, isBestSeller,
             flashSale, flashSalePrice, flashSaleEnd, sponsored, installmentEligible, installmentPrice,
             visibility, status,
@@ -404,6 +405,8 @@ router.post('/', authenticateToken, requireAdmin, validate(schemas.product), asy
 
         const toBool = (v) => v === true || v === 'true';
         const slugBase = slug || name.trim().toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9-]/g, '');
+        const cleanVariants = sanitizeVariants(variants);
+        const variantTotal = cleanVariants.length ? variantsTotal({ variants: cleanVariants }) : null;
 
         const productData = {
             name: name.trim(),
@@ -412,7 +415,7 @@ router.post('/', authenticateToken, requireAdmin, validate(schemas.product), asy
             shortDescription: shortDescription || '',
             price: parseFloat(price),
             originalPrice: originalPrice ? parseFloat(originalPrice) : null,
-            stock: stock ? parseInt(stock) : 0,
+            stock: variantTotal !== null ? variantTotal : (stock ? parseInt(stock) : 0),
             stockThreshold: stockThreshold ? parseInt(stockThreshold) : 5,
             sku: sku ? sku.trim() : undefined,
             brand: brand ? brand.trim() : '',
@@ -426,6 +429,7 @@ router.post('/', authenticateToken, requireAdmin, validate(schemas.product), asy
             sizes: sanitizeArray(sizes),
             colors: sanitizeArray(colors),
             colorSwatches: Array.isArray(colorSwatches) ? colorSwatches : [],
+            variants: cleanVariants,
             specifications: Array.isArray(specifications) ? specifications : [],
             tags: sanitizeArray(tags),
             relatedProducts: Array.isArray(relatedProducts) ? relatedProducts : [],
@@ -445,7 +449,7 @@ router.post('/', authenticateToken, requireAdmin, validate(schemas.product), asy
             installmentPrice: installmentPrice ? parseFloat(installmentPrice) : null,
             visibility: visibility || 'visible',
             status: status || 'published',
-            inStock: toBool(soldOut) ? false : ((parseInt(stock) > 0) || toBool(preOrder) || toBool(limitedAvailable) || (parseInt(limitedPieces) > 0)),
+            inStock: toBool(soldOut) ? false : ((variantTotal !== null ? variantTotal > 0 : parseInt(stock) > 0) || toBool(preOrder) || toBool(limitedAvailable) || (parseInt(limitedPieces) > 0)),
             // New fields
             barcode: barcode || '',
             subcategory: subcategory || '',
@@ -563,7 +567,7 @@ router.put('/:id', authenticateToken, requireAdmin, validate(schemas.product), a
         const {
             name, slug, description, shortDescription, price, originalPrice, stock, stockThreshold,
             sku, brand, material, category, gender, thumbnail, images, gallery, images360,
-            sizes, colors, colorSwatches, specifications, tags, relatedProducts,
+            sizes, colors, colorSwatches, variants, specifications, tags, relatedProducts,
             limitedPieces, limitedAvailable, preOrder, soldOut, deliveryEstimate, featured, isNewArrival, isBestSeller,
             flashSale, flashSalePrice, flashSaleEnd, sponsored, installmentEligible, installmentPrice,
             visibility, status,
@@ -582,6 +586,7 @@ router.put('/:id', authenticateToken, requireAdmin, validate(schemas.product), a
         };
 
         const toBool = (v) => v === true || v === 'true';
+        const cleanVariants = variants !== undefined ? sanitizeVariants(variants) : null;
 
         const updateData = {};
         if (name !== undefined) updateData.name = name.trim();
@@ -608,6 +613,11 @@ router.put('/:id', authenticateToken, requireAdmin, validate(schemas.product), a
         if (sizes !== undefined) updateData.sizes = sanitizeArray(sizes);
         if (colors !== undefined) updateData.colors = sanitizeArray(colors);
         if (colorSwatches !== undefined) updateData.colorSwatches = Array.isArray(colorSwatches) ? colorSwatches : [];
+        if (cleanVariants !== null) {
+            updateData.variants = cleanVariants;
+            // Keep the product-level stock in sync so alerts and reports stay accurate.
+            if (cleanVariants.length) updateData.stock = variantsTotal({ variants: cleanVariants });
+        }
         if (specifications !== undefined) updateData.specifications = Array.isArray(specifications) ? specifications : [];
         if (tags !== undefined) updateData.tags = sanitizeArray(tags);
         if (relatedProducts !== undefined) updateData.relatedProducts = Array.isArray(relatedProducts) ? relatedProducts : [];
@@ -649,7 +659,7 @@ router.put('/:id', authenticateToken, requireAdmin, validate(schemas.product), a
         if (canonicalUrl !== undefined) updateData.canonicalUrl = canonicalUrl;
 
         // Recalculate inStock based on all relevant flags
-        const finalStock = stock !== undefined ? parseInt(stock) : undefined;
+        const finalStock = updateData.stock !== undefined ? updateData.stock : (stock !== undefined ? parseInt(stock) : undefined);
         const finalSoldOut = soldOut !== undefined ? toBool(soldOut) : undefined;
         const finalPreOrder = preOrder !== undefined ? toBool(preOrder) : undefined;
         const finalLimitedAvail = limitedAvailable !== undefined ? toBool(limitedAvailable) : undefined;
