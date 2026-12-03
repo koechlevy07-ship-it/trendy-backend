@@ -7,7 +7,7 @@
     "start": "node server.js",
     "dev": "nodemon server.js",
     "seed": "node seed.js",
-    "test": "echo \"No tests defined yet\" && exit 0",
+    "test": "node --test tests/variantStock.test.js tests/csv.test.js tests/refundPolicy.test.js tests/stockRelease.test.js tests/refundService.test.js",
     "lint": "eslint . --ext .js",
     "lint:fix": "eslint . --ext .js --fix"
   },

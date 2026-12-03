@@ -1,4 +1,5 @@
 const express = require('express');
+const crypto = require('crypto');
 const router = express.Router();
 const Order = require('../models/Order');
 const Product = require('../models/Product');
@@ -9,7 +10,11 @@ const { authenticateToken, requireAdmin } = require('../middleware/auth');
 const { validate, schemas } = require('../middleware/validate');
 const { sendOrderConfirmation, sendAdminNewOrder, sendOrderStatusUpdate } = require('../services/emailService');
 const { processMpesaPayment, verifyMpesaPayment } = require('../services/paymentService');
-const { variantStock, findVariant, hasVariants } = require('../utils/variantStock');
+const { hasVariants, resolveVariant, variantKeyOf } = require('../utils/variantStock');
+const { releaseOrderStock } = require('../services/stockRelease');
+const { settleRefund } = require('../services/refundService');
+const refundPolicy = require('../services/refundPolicy');
+const { toCsv, ORDER_HEADERS, orderRows } = require('../utils/csv');
 
 function escapeRegex(str) { return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 
@@ -21,13 +26,29 @@ function getEffectiveStock(product) {
 }
 
 function stockFor(product, size, color) {
-    // Per-variant products require a chosen option. Without one we cannot
-    // know which variant to reserve, so the item is treated as unavailable.
+    // Per-variant products require an exact, unambiguous variant. Missing or
+    // ambiguous selections are treated as unavailable (fail closed).
     if (hasVariants(product)) {
-        const variant = variantStock(product, size, color);
-        return variant === null ? 0 : variant;
+        const resolved = resolveVariant(product, size, color);
+        if (resolved.status !== 'exact') return 0;
+        const value = Number(resolved.variant.stock);
+        return Number.isFinite(value) ? Math.max(0, value) : 0;
     }
     return getEffectiveStock(product);
+}
+
+// Keep the product-level stock field in step with the sum of its variants.
+async function syncVariantAggregateStock(productId) {
+    const product = await Product.findById(productId).lean();
+    if (!product || !Array.isArray(product.variants) || !product.variants.length) return;
+    const total = product.variants.reduce(
+        (sum, variant) => sum + Math.max(0, Number(variant.stock) || 0),
+        0
+    );
+    await Product.updateOne(
+        { _id: productId },
+        { $set: { stock: total, inStock: total > 0, soldOut: total <= 0 } }
+    );
 }
 
 async function logInventoryChange(productId, qty, type, reason, ref = '') {
@@ -53,31 +74,25 @@ async function logInventoryChange(productId, qty, type, reason, ref = '') {
 
 // Atomically deduct stock so it can never go negative. Returns false if there
 // is not enough stock left (e.g. a concurrent order took it first).
-async function applyStockDeduction({ productId, qty, limited, size, color }) {
-    if (size || color) {
-        // Atomic per-variant deduction. The product-level stock is kept in sync.
-        const exact = value => new RegExp('^' + String(value == null ? '' : value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i');
+async function applyStockDeduction({ productId, qty, limited, size, color, variantId }) {
+    if (variantId || size || color) {
+        const filter = { _id: productId };
+        if (variantId) {
+            // Snapshot identity is authoritative and cannot drift with edits.
+            filter.variants = { $elemMatch: { _id: variantId, stock: { $gte: qty } } };
+        } else {
+            const exact = value => new RegExp('^' + String(value == null ? '' : value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i');
+            filter.variants = {
+                $elemMatch: { size: exact(size), color: exact(color), stock: { $gte: qty } }
+            };
+        }
         const updated = await Product.findOneAndUpdate(
-            {
-                _id: productId,
-                variants: {
-                    $elemMatch: {
-                        size: exact(size),
-                        color: exact(color),
-                        stock: { $gte: qty }
-                    }
-                }
-            },
-            { $inc: { 'variants.$.stock': -qty, stock: -qty, totalSold: qty } },
+            filter,
+            { $inc: { 'variants.$.stock': -qty, totalSold: qty } },
             { new: true }
         );
         if (!updated) return false;
-        const variant = findVariant(updated, size, color);
-        if (variant && variant.stock <= 0 && !updated.preOrder && !updated.limitedAvailable) {
-            await Product.findByIdAndUpdate(productId, { $set: { inStock: false, soldOut: true } });
-        } else {
-            await Product.findByIdAndUpdate(productId, { $set: { inStock: true, soldOut: false } });
-        }
+        await syncVariantAggregateStock(productId);
         return true;
     }
     if (limited) {
@@ -109,7 +124,16 @@ async function applyStockDeduction({ productId, qty, limited, size, color }) {
 }
 
 // Restore a deduction that must be rolled back (order creation failed).
-async function restoreStockDeduction({ productId, qty, limited, size, color }, ref = '') {
+async function restoreStockDeduction({ productId, qty, limited, size, color, variantId }, ref = '') {
+    if (variantId) {
+        await Product.updateOne(
+            { _id: productId, 'variants._id': variantId },
+            { $inc: { 'variants.$.stock': qty, totalSold: -qty } }
+        );
+        await syncVariantAggregateStock(productId);
+        await logInventoryChange(productId, qty, 'cancel', 'Order placement rolled back', ref);
+        return;
+    }
     if (size || color) {
         const exact = value => new RegExp('^' + String(value == null ? '' : value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i');
         await Product.updateOne(
@@ -118,10 +142,10 @@ async function restoreStockDeduction({ productId, qty, limited, size, color }, r
                 variants: { $elemMatch: { size: exact(size), color: exact(color) } }
             },
             {
-                $inc: { 'variants.$.stock': qty, stock: qty, totalSold: -qty },
-                $set: { inStock: true, soldOut: false }
+                $inc: { 'variants.$.stock': qty, totalSold: -qty }
             }
         );
+        await syncVariantAggregateStock(productId);
         await logInventoryChange(productId, qty, 'cancel', 'Order placement rolled back', ref);
         return;
     }
@@ -139,33 +163,15 @@ async function restoreStockDeduction({ productId, qty, limited, size, color }, r
     await logInventoryChange(productId, qty, 'cancel', 'Order placement rolled back', ref);
 }
 
-// Restore stock for a cancelled/returned/refunded order line.
-async function restoreOrderStock(item, type, reason, ref = '') {
-    const product = await Product.findById(item.productId).lean();
-    const variant = product ? findVariant(product, item.size, item.color) : null;
-    if (variant && variant._id) {
-        await Product.updateOne(
-            { _id: item.productId, 'variants._id': variant._id },
-            {
-                $inc: { 'variants.$.stock': item.quantity, stock: item.quantity, totalSold: -item.quantity },
-                $set: { inStock: true, soldOut: false }
-            }
-        );
-        await logInventoryChange(item.productId, item.quantity, type, reason, ref);
-        return;
-    }
-    if (product && (product.limitedAvailable || product.limitedPieces > 0)) {
-        await Product.findByIdAndUpdate(item.productId, {
-            $inc: { limitedPieces: item.quantity },
-            $set: { limitedAvailable: true, inStock: true, soldOut: false }
-        });
-    } else {
-        await Product.findByIdAndUpdate(item.productId, {
-            $inc: { stock: item.quantity, totalSold: -item.quantity },
-            $set: { inStock: true, soldOut: false }
-        });
-    }
-    await logInventoryChange(item.productId, item.quantity, type, reason, ref);
+// Release stock for a cancelled/returned order through the durable ledger.
+// Call sites pass the order (not individual items) so concurrent paths share
+// one idempotent claim.
+async function restoreOrderStock(order, type, reason) {
+    return releaseOrderStock(order._id, {
+        type,
+        reason,
+        log: logInventoryChange
+    });
 }
 
 function generateOrderNumber() {
@@ -269,14 +275,10 @@ router.get('/export', authenticateToken, requireAdmin, async (req, res) => {
             ];
         }
         const orders = await Order.find(filter).populate('user', 'name email').sort({ createdAt: -1 });
-        const headers = 'Order #,Customer,Email,Phone,County,City,Address,Items,Subtotal,Delivery,Tax,Discount,Coupon,Total,Payment,Payment Status,Status,Courier,Tracking,Date';
-        const csv = orders.map(o => {
-            const items = o.items.map(i => `${i.name} x${i.quantity}`).join('; ');
-            return `"${o.orderNumber}","${o.shippingAddress?.fullName || ''}","${o.email || o.user?.email || ''}","${o.shippingAddress?.phone || ''}","${o.shippingAddress?.county || ''}","${o.shippingAddress?.city || ''}","${o.shippingAddress?.street || ''} ${o.shippingAddress?.apartment || ''}","${items}",${o.subtotal},${o.deliveryFee},${o.tax || 0},${o.discount || 0},"${o.couponCode || ''}",${o.total},"${o.paymentMethod}","${o.paymentDetails?.paymentStatus || 'pending'}","${o.status}","${o.courier || ''}","${o.trackingNumber || ''}","${o.createdAt}"`;
-        }).join('\n');
-        res.setHeader('Content-Type', 'text/csv');
+        const csv = toCsv(ORDER_HEADERS, orderRows(orders));
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
         res.setHeader('Content-Disposition', `attachment; filename=orders-${Date.now()}.csv`);
-        res.send(headers + '\n' + csv);
+        res.send(csv);
     } catch (err) {
         res.status(500).json({ success: false, message: 'Internal server error' });
     }
@@ -545,25 +547,62 @@ router.post('/', authenticateToken, validate(schemas.order), async (req, res) =>
             if (!product) return res.status(400).json({ success: false, message: `Product not found: ${item.productId || item.id}` });
             const qty = item.quantity || 1;
 
-            const available = stockFor(product, item.size, item.color);
+            let variant = null;
+            let available;
+            if (hasVariants(product)) {
+                // Variant products require an exact, unambiguous size+color.
+                // Guessing or falling back to a wildcard could reserve stock
+                // from the wrong variant, so ambiguous requests are rejected.
+                const resolution = resolveVariant(product, item.size, item.color);
+                if (resolution.status === 'ambiguous') {
+                    return res.status(400).json({
+                        success: false,
+                        message: `Multiple variants match the selected size and color for "${product.name}". Please choose a different option.`
+                    });
+                }
+                if (resolution.status !== 'exact') {
+                    return res.status(400).json({
+                        success: false,
+                        message: `Please select an available size and color for "${product.name}".`
+                    });
+                }
+                variant = resolution.variant;
+                const variantQty = Number(variant.stock);
+                available = Number.isFinite(variantQty) ? Math.max(0, variantQty) : 0;
+            } else {
+                available = stockFor(product, item.size, item.color);
+            }
+
             if (available < qty) {
                 return res.status(400).json({ success: false, message: `Insufficient stock for "${product.name}". Available: ${available}, requested: ${qty}` });
             }
+
+            const size = variant ? (variant.size || '') : '';
+            const color = variant ? (variant.color || '') : '';
+            const variantId = variant ? String(variant._id) : '';
+            // Deduct from limitedPieces only when that is the source that
+            // stockFor() validated; otherwise deduct the regular stock field.
+            const useLimited = !variant && !(Number(product.stock) > 0) && !!product.limitedAvailable;
             if (!product.preOrder) {
                 stockUpdates.push({
                     productId: product._id,
                     qty,
-                    limited: !!product.limitedAvailable,
-                    size: hasVariants(product) ? (item.size || '') : '',
-                    color: hasVariants(product) ? (item.color || '') : ''
+                    limited: useLimited,
+                    size,
+                    color,
+                    variantId
                 });
             }
 
-            const price = product.price;
+            const price = variant && variant.priceOverride !== null && variant.priceOverride !== undefined
+                ? Number(variant.priceOverride)
+                : (Number(product.price) || 0);
             const img = product.images && product.images.length > 0 ? product.images[0] : '';
             const lineTotal = price * qty;
             subtotal += lineTotal;
             orderItems.push({
+                // Stable line identity for the idempotent stock-release ledger.
+                lineId: crypto.randomUUID(),
                 productId: product._id,
                 name: product.name,
                 quantity: qty,
@@ -572,9 +611,14 @@ router.post('/', authenticateToken, validate(schemas.order), async (req, res) =>
                 discount: 0,
                 lineTotal,
                 image: img,
-                size: item.size || '',
-                color: item.color || '',
-                sku: product.sku || '',
+                // Canonical variant values from the matched variant, not raw input.
+                size,
+                color,
+                sku: variant?.sku || product.sku || '',
+                variantId,
+                variantKey: variant ? variantKeyOf(size, color, variant.sku) : '',
+                variantSku: variant?.sku || '',
+                limited: useLimited,
                 brand: product.brand || '',
                 category: product.category || ''
             });
@@ -724,12 +768,12 @@ router.post('/:id/return', authenticateToken, requireAdmin, async (req, res) => 
         order.returnReason = reason || '';
         order.returnDate = new Date();
         order.timeline.push({ status: 'returned', note: note || 'Return processed', admin: req.user?.name || req.user?.email || 'admin', timestamp: new Date() });
-
-        for (const item of order.items) {
-            await restoreOrderStock(item, 'return', 'Return processed', order.orderNumber);
-        }
         await order.save();
-        res.json({ success: true, data: order });
+
+        // Return/cancel are the only paths that restore stock. The ledger
+        // claims the order once, so a retried request cannot double-restore.
+        const stockRelease = await restoreOrderStock(order, 'return', 'Return processed');
+        res.json({ success: true, data: order, stockRelease });
     } catch (err) {
         res.status(500).json({ success: false, message: 'Internal server error' });
     }
@@ -743,24 +787,28 @@ router.post('/admin/bulk', authenticateToken, requireAdmin, async (req, res) => 
             return res.status(400).json({ success: false, message: 'orderIds and action required' });
 
         const adminName = req.user?.name || req.user?.email || 'admin';
-        const results = { updated: 0, errors: [] };
+        const results = { updated: 0, errors: [], warnings: [] };
 
         for (const id of orderIds) {
             try {
                 const order = await Order.findById(id);
                 if (!order) { results.errors.push({ id, message: 'Not found' }); continue; }
+                let release = null;
 
                 if (action === 'update-status') {
                     if (!value || !isValidTransition(order.status, value)) {
                         results.errors.push({ id, message: `Invalid transition: ${order.status} -> ${value}` }); continue;
                     }
+                    if (value === 'refunded' && (order.refundStatus !== 'completed' || order.paymentDetails?.paymentStatus !== 'refunded')) {
+                        results.errors.push({ id, message: 'Status "refunded" requires a settled refund' }); continue;
+                    }
                     const old = order.status;
                     order.status = value;
                     order.timeline.push({ status: value, note: note || `Bulk status update to ${value}`, admin: adminName, timestamp: new Date() });
                     if (value === 'cancelled' && old !== 'cancelled') {
-                        for (const item of order.items) {
-                            await restoreOrderStock(item, 'cancel', 'Bulk cancel', order.orderNumber);
-                        }
+                        release = { type: 'cancel', reason: 'Bulk cancel' };
+                    } else if (value === 'returned' && old !== 'returned') {
+                        release = { type: 'return', reason: 'Bulk return' };
                     }
                     const user = await User.findById(order.user).select('name email');
                     if (user) sendOrderStatusUpdate(order, user, old).catch(() => {});
@@ -789,13 +837,17 @@ router.post('/admin/bulk', authenticateToken, requireAdmin, async (req, res) => 
                     order.status = 'cancelled';
                     order.cancelReason = note || 'Bulk cancelled';
                     order.timeline.push({ status: 'cancelled', note: note || 'Bulk cancelled', admin: adminName, timestamp: new Date() });
-                    for (const item of order.items) {
-                        await restoreOrderStock(item, 'cancel', 'Bulk cancel', order.orderNumber);
-                    }
+                    release = { type: 'cancel', reason: 'Bulk cancel' };
                 } else {
                     results.errors.push({ id, message: `Unknown action: ${action}` }); continue;
                 }
                 await order.save();
+                if (release) {
+                    const stockRelease = await restoreOrderStock(order, release.type, release.reason);
+                    if (!stockRelease.ok) {
+                        results.warnings.push({ id, message: `Stock release needs review (${stockRelease.code || stockRelease.state})` });
+                    }
+                }
                 results.updated++;
             } catch (err) { results.errors.push({ id, message: err.message }); }
         }
@@ -828,19 +880,18 @@ router.post('/export', authenticateToken, requireAdmin, async (req, res) => {
         const orders = await Order.find(filter).populate('user', 'name email').sort({ createdAt: -1 });
 
         if (format === 'csv') {
-            const headers = 'Order #,Customer,Email,Phone,Items,Subtotal,Delivery,Discount,Total,Payment,Status,Courier,Tracking,Date';
-            const csv = orders.map(o => {
-                const items = o.items.map(i => `${i.name} x${i.quantity}`).join('; ');
-                return `"${o.orderNumber}","${o.shippingAddress?.fullName || ''}","${o.email || o.user?.email || ''}","${o.shippingAddress?.phone || ''}","${items}",${o.subtotal},${o.deliveryFee},${o.discount || 0},${o.total},"${o.paymentMethod}","${o.status}","${o.courier || ''}","${o.trackingNumber || ''}","${o.createdAt}"`;
-            }).join('\n');
-            res.setHeader('Content-Type', 'text/csv');
+            const csv = toCsv(ORDER_HEADERS, orderRows(orders));
+            res.setHeader('Content-Type', 'text/csv; charset=utf-8');
             res.setHeader('Content-Disposition', `attachment; filename=orders-${Date.now()}.csv`);
-            return res.send(headers + '\n' + csv);
+            return res.send(csv);
         }
 
         const data = orders.map(o => ({
             orderNumber: o.orderNumber, customer: o.shippingAddress?.fullName || '', email: o.email || o.user?.email || '',
-            phone: o.shippingAddress?.phone || '', items: o.items.map(i => ({ name: i.name, qty: i.quantity, price: i.price })),
+            phone: o.shippingAddress?.phone || '', items: o.items.map(i => ({
+                name: i.name, qty: i.quantity, price: i.price,
+                size: i.size || '', color: i.color || '', sku: i.sku || i.variantSku || ''
+            })),
             subtotal: o.subtotal, deliveryFee: o.deliveryFee, discount: o.discount, total: o.total,
             paymentMethod: o.paymentMethod, paymentStatus: o.paymentDetails?.paymentStatus || 'pending',
             status: o.status, courier: o.courier || '', trackingNumber: o.trackingNumber || '',
@@ -872,11 +923,9 @@ router.put('/:id/cancel', authenticateToken, async (req, res) => {
         order.timeline.push({ status: 'cancelled', note: reason || 'Cancelled by customer', timestamp: new Date() });
         await order.save();
 
-        for (const item of order.items) {
-            await restoreOrderStock(item, 'cancel', 'Order cancelled by customer', order.orderNumber);
-        }
+        const stockRelease = await restoreOrderStock(order, 'cancel', 'Order cancelled by customer');
 
-        res.json({ success: true, data: order });
+        res.json({ success: true, data: order, stockRelease });
     } catch (err) {
         res.status(500).json({ success: false, message: 'Internal server error' });
     }
@@ -889,23 +938,24 @@ router.put('/:id/status', authenticateToken, requireAdmin, async (req, res) => {
         const order = await Order.findById(req.params.id);
         if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
         const oldStatus = order.status;
+        const statusChanged = Boolean(status && status !== oldStatus);
+        let stockRelease = null;
 
-        if (status && status !== oldStatus) {
+        if (statusChanged) {
             if (!isValidTransition(oldStatus, status)) {
                 return res.status(400).json({
                     success: false,
                     message: `Cannot transition from "${oldStatus}" to "${status}". Allowed: ${(validTransitions[oldStatus] || []).join(', ') || 'none'}`
                 });
             }
+            // The refunded order status is reserved for settled refunds. It
+            // cannot be reached by a plain status edit or bulk action.
+            if (status === 'refunded' && (order.refundStatus !== 'completed' || order.paymentDetails?.paymentStatus !== 'refunded')) {
+                return res.status(400).json({ success: false, message: 'Status "refunded" requires a settled refund.' });
+            }
             const adminName = req.user?.name || req.user?.email || 'admin';
             order.status = status;
             order.timeline.push({ status, note: note || `Status updated to ${status}`, admin: adminName, timestamp: new Date() });
-
-            if (status === 'cancelled' && oldStatus !== 'cancelled') {
-                for (const item of order.items) {
-                    await restoreOrderStock(item, 'cancel', 'Order cancelled by admin', order.orderNumber);
-                }
-            }
         }
 
         if (trackingNumber !== undefined) order.trackingNumber = trackingNumber;
@@ -917,12 +967,17 @@ router.put('/:id/status', authenticateToken, requireAdmin, async (req, res) => {
         }
         await order.save();
 
-        if (status && status !== oldStatus) {
+        if (statusChanged) {
+            if (status === 'cancelled') {
+                stockRelease = await restoreOrderStock(order, 'cancel', 'Order cancelled by admin');
+            } else if (status === 'returned') {
+                stockRelease = await restoreOrderStock(order, 'return', 'Order returned');
+            }
             const user = await User.findById(order.user).select('name email');
             if (user) sendOrderStatusUpdate(order, user, oldStatus).catch(() => {});
         }
 
-        res.json({ success: true, data: order });
+        res.json({ success: true, data: order, stockRelease });
     } catch (err) {
         res.status(500).json({ success: false, message: 'Internal server error' });
     }
@@ -935,7 +990,19 @@ router.put('/:id/payment', authenticateToken, requireAdmin, async (req, res) => 
         const order = await Order.findById(req.params.id);
         if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
-        const validStatuses = ['pending', 'completed', 'failed', 'refunded', 'partially_refunded'];
+        const currentPaymentStatus = order.paymentDetails?.paymentStatus || 'pending';
+        if (['refunded', 'partially_refunded'].includes(currentPaymentStatus) || order.refundStatus === 'completed') {
+            return res.status(409).json({
+                success: false,
+                message: 'Refunded payments can only be changed through refund settlement.'
+            });
+        }
+
+        // Refunded states are derived from settlement evidence, never typed in.
+        const validStatuses = ['pending', 'completed', 'failed'];
+        if (paymentStatus && ['refunded', 'partially_refunded'].includes(paymentStatus)) {
+            return res.status(400).json({ success: false, message: 'Refunded payment status is set by refund settlement only.' });
+        }
         if (paymentStatus && !validStatuses.includes(paymentStatus))
             return res.status(400).json({ success: false, message: 'Invalid payment status' });
 
@@ -982,63 +1049,124 @@ router.put('/:id/tracking', authenticateToken, requireAdmin, async (req, res) =>
     }
 });
 
-// PUT /api/orders/:id/refund – process refund (admin)
+// PUT /api/orders/:id/refund – approve or reject a refund request (admin)
+// Settlement is a separate, evidence-backed step. Approval never moves money.
 router.put('/:id/refund', authenticateToken, requireAdmin, async (req, res) => {
     try {
         const { refundStatus, refundAmount, note } = req.body;
         const order = await Order.findById(req.params.id);
         if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
-        if (!['approved', 'rejected', 'completed'].includes(refundStatus))
-            return res.status(400).json({ success: false, message: 'Invalid refund status' });
+
+        if (!['approved', 'rejected'].includes(refundStatus)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Use this endpoint to approve or reject a refund. Completion requires POST /:id/refund/settle with provider or manual evidence.'
+            });
+        }
 
         const oldRefundStatus = order.refundStatus || 'none';
+        if (oldRefundStatus === refundStatus) {
+            return res.json({ success: true, data: order, message: `Refund already ${refundStatus}.` });
+        }
+
         const allowedRefundTransitions = {
-            none: ['requested', 'approved', 'rejected', 'completed'],
-            requested: ['approved', 'rejected', 'completed'],
-            approved: ['completed', 'rejected'],
-            rejected: ['requested', 'approved', 'completed'],
+            none: ['approved', 'rejected'],
+            requested: ['approved', 'rejected'],
+            rejected: ['approved'],
+            approved: ['rejected'],
             completed: []
         };
         if (!allowedRefundTransitions[oldRefundStatus]?.includes(refundStatus)) {
             return res.status(400).json({ success: false, message: `Cannot change refund from "${oldRefundStatus}" to "${refundStatus}"` });
         }
-        if (refundStatus === 'completed' && !['delivered', 'returned'].includes(order.status) && !['requested', 'approved'].includes(oldRefundStatus)) {
-            return res.status(400).json({ success: false, message: 'A refund can only be completed after delivery/return or an approved refund request' });
-        }
-        if (order.status === 'cancelled' && refundStatus !== 'rejected') {
-            return res.status(400).json({ success: false, message: 'Cancelled orders cannot be refunded' });
-        }
 
-        const amount = refundAmount === undefined ? order.total : Number(refundAmount);
-        if (!Number.isFinite(amount) || amount <= 0 || amount > order.total) {
-            return res.status(400).json({ success: false, message: 'Invalid refund amount' });
-        }
-
-        order.refundStatus = refundStatus;
-        order.refundAmount = amount;
-        if (refundStatus === 'approved' || refundStatus === 'completed') {
-            order.refundDate = new Date();
-            order.paymentDetails.paymentStatus = refundStatus === 'completed' ? 'refunded' : 'partially_refunded';
-            if (refundStatus === 'completed') order.status = 'refunded';
-            order.timeline.push({ status: order.status, note: `Refund ${refundStatus}${note ? ': ' + note : ''}`, admin: req.user?.name || req.user?.email || 'admin', timestamp: new Date() });
-
-            if (refundStatus === 'completed' && oldRefundStatus !== 'completed') {
-                for (const item of order.items) {
-                    await restoreOrderStock(item, 'refund', 'Stock restored from refund', order.orderNumber);
-                }
+        if (refundStatus === 'approved') {
+            if (!['delivered', 'returned'].includes(order.status)) {
+                return res.status(400).json({ success: false, message: 'A refund can only be approved after delivery or return.' });
             }
+
+            const balance = refundPolicy.refundableBalance(order);
+            if (balance <= 0) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'No captured payment is available to refund. Mark the payment as completed first.'
+                });
+            }
+
+            const amount = refundAmount === undefined || refundAmount === null
+                ? (Number(order.refundAmount) > 0 ? Number(order.refundAmount) : balance)
+                : Number(refundAmount);
+            if (!Number.isFinite(amount) || amount <= 0 || amount > balance) {
+                return res.status(400).json({ success: false, message: `Refund amount must be between 1 and ${balance}.` });
+            }
+
+            order.refundStatus = 'approved';
+            order.refundAmount = amount;
+            order.refundDate = new Date();
+            order.timeline.push({
+                status: order.status,
+                note: `Refund approved${note ? ': ' + note : ''}`,
+                admin: req.user?.name || req.user?.email || 'admin',
+                timestamp: new Date()
+            });
         } else {
-            order.timeline.push({ status: order.status, note: `Refund ${refundStatus}${note ? ': ' + note : ''}`, admin: req.user?.name || req.user?.email || 'admin', timestamp: new Date() });
+            order.refundStatus = 'rejected';
+            order.timeline.push({
+                status: order.status,
+                note: `Refund rejected${note ? ': ' + note : ''}`,
+                admin: req.user?.name || req.user?.email || 'admin',
+                timestamp: new Date()
+            });
         }
+
         await order.save();
 
         const user = await User.findById(order.user).select('name email');
-        if (user && (refundStatus === 'approved' || refundStatus === 'completed')) {
+        if (user && refundStatus === 'approved') {
             sendOrderStatusUpdate(order, user, '').catch(() => {});
         }
 
         res.json({ success: true, data: order });
     } catch (err) {
+        res.status(500).json({ success: false, message: 'Internal server error' });
+    }
+});
+
+// POST /api/orders/:id/refund/settle – settle an approved refund with evidence.
+// Provider settlement is only attempted for card/Stripe payments. Manual/offline
+// settlement is disabled unless the owner enables an explicit policy.
+router.post('/:id/refund/settle', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+        const { method, amount, evidence, idempotencyKey, note } = req.body;
+        const order = await Order.findById(req.params.id);
+        if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+        const result = await settleRefund(order, {
+            method: method || 'provider',
+            amount,
+            evidence: evidence && typeof evidence === 'object' ? evidence : {},
+            idempotencyKey: idempotencyKey ? String(idempotencyKey) : '',
+            note: note || '',
+            actor: req.user?.name || req.user?.email || 'admin'
+        });
+
+        if (!result.ok) {
+            const clientError = [
+                'not_approved', 'invalid_amount', 'unsupported_method',
+                'manual_policy_disabled', 'missing_manual_reference',
+                'provider_not_supported', 'missing_provider_reference'
+            ].includes(result.code);
+            return res.status(clientError ? 400 : 409).json({
+                success: false,
+                code: result.code || 'settlement_failed',
+                message: result.message || 'Refund settlement failed.'
+            });
+        }
+
+        const updated = await Order.findById(order._id);
+        res.json({ success: true, data: updated, settlement: result });
+    } catch (err) {
+        console.error('POST /:id/refund/settle error:', err);
         res.status(500).json({ success: false, message: 'Internal server error' });
     }
 });
@@ -1103,6 +1231,9 @@ router.post('/:id/pay-mpesa', authenticateToken, async (req, res) => {
         if (order.user.toString() !== req.user.id && req.user.role !== 'admin') {
             return res.status(403).json({ success: false, message: 'Not authorized' });
         }
+        if (['refunded', 'partially_refunded'].includes(order.paymentDetails?.paymentStatus) || order.refundStatus === 'completed') {
+            return res.status(409).json({ success: false, message: 'This order has already been refunded.' });
+        }
         if (order.status !== 'pending') {
             return res.status(409).json({ success: false, message: `Order is "${order.status}" — cannot be paid` });
         }
@@ -1146,6 +1277,9 @@ router.post('/:id/verify-payment', authenticateToken, async (req, res) => {
         if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
         if (order.user.toString() !== req.user.id && req.user.role !== 'admin') {
             return res.status(403).json({ success: false, message: 'Not authorized' });
+        }
+        if (['refunded', 'partially_refunded'].includes(order.paymentDetails?.paymentStatus) || order.refundStatus === 'completed') {
+            return res.status(409).json({ success: false, message: 'This order has already been refunded.' });
         }
 
         const checkoutRequestId = order.paymentDetails?.checkoutRequestId;

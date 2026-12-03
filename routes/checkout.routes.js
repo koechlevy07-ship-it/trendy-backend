@@ -10,6 +10,8 @@ const Settings = require('../models/Settings');
 const { authenticateToken, requireAdmin } = require('../middleware/auth');
 const { validate, schemas } = require('../middleware/validate');
 const crypto = require('crypto');
+const { hasVariants, resolveVariant, variantKeyOf } = require('../utils/variantStock');
+const { releaseOrderStock } = require('../services/stockRelease');
 
 // Import payment services (to be implemented)
 const { processMpesaPayment, verifyMpesaPayment, processStripePayment, processPaypalPayment } = require('../services/paymentService');
@@ -27,7 +29,24 @@ function getEffectiveStock(product) {
 }
 
 // Atomically deduct stock so it can never go negative.
-async function applyStockDeduction({ productId, qty, limited }) {
+async function applyStockDeduction({ productId, qty, limited, size, color, variantId }) {
+    if (variantId || size || color) {
+        const filter = { _id: productId };
+        if (variantId) {
+            filter.variants = { $elemMatch: { _id: variantId, stock: { $gte: qty } } };
+        } else {
+            const exact = value => new RegExp('^' + String(value == null ? '' : value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i');
+            filter.variants = { $elemMatch: { size: exact(size), color: exact(color), stock: { $gte: qty } } };
+        }
+        const updated = await Product.findOneAndUpdate(
+            filter,
+            { $inc: { 'variants.$.stock': -qty, totalSold: qty } },
+            { new: true }
+        );
+        if (!updated) return false;
+        await syncVariantAggregateStock(productId);
+        return true;
+    }
     if (limited) {
         const updated = await Product.findOneAndUpdate(
             { _id: productId, limitedPieces: { $gte: qty } },
@@ -56,8 +75,32 @@ async function applyStockDeduction({ productId, qty, limited }) {
     return true;
 }
 
+async function syncVariantAggregateStock(productId) {
+    const product = await Product.findById(productId).lean();
+    if (!product || !Array.isArray(product.variants) || !product.variants.length) return;
+    const total = product.variants.reduce((sum, v) => sum + Math.max(0, Number(v.stock) || 0), 0);
+    await Product.updateOne({ _id: productId }, { $set: { stock: total, inStock: total > 0, soldOut: total <= 0 } });
+}
+
 // Restore a deduction that must be rolled back (order creation failed).
-async function restoreStockDeduction({ productId, qty, limited }) {
+async function restoreStockDeduction({ productId, qty, limited, size, color, variantId }) {
+    if (variantId) {
+        await Product.updateOne(
+            { _id: productId, 'variants._id': variantId },
+            { $inc: { 'variants.$.stock': qty, totalSold: -qty } }
+        );
+        await syncVariantAggregateStock(productId);
+        return;
+    }
+    if (size || color) {
+        const exact = value => new RegExp('^' + String(value == null ? '' : value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i');
+        await Product.updateOne(
+            { _id: productId, variants: { $elemMatch: { size: exact(size), color: exact(color) } } },
+            { $inc: { 'variants.$.stock': qty, totalSold: -qty } }
+        );
+        await syncVariantAggregateStock(productId);
+        return;
+    }
     if (limited) {
         await Product.findByIdAndUpdate(productId, {
             $inc: { limitedPieces: qty },
@@ -71,22 +114,8 @@ async function restoreStockDeduction({ productId, qty, limited }) {
     }
 }
 
-// Restore stock for a cancelled/returned/refunded order line.
-async function restoreCheckoutStock(item, action, reason) {
-    const product = await Product.findById(item.productId);
-    if (product && (product.limitedAvailable || product.limitedPieces > 0)) {
-        await Product.findByIdAndUpdate(item.productId, {
-            $inc: { limitedPieces: item.quantity },
-            $set: { limitedAvailable: true, inStock: true, soldOut: false }
-        });
-    } else {
-        await Product.findByIdAndUpdate(item.productId, {
-            $inc: { stock: item.quantity, totalSold: -item.quantity },
-            $set: { inStock: true, soldOut: false }
-        });
-    }
-    await logInventoryChange(item.productId, item.quantity, action, reason, item.orderNumber || '');
-}
+// Restore stock for a cancelled/returned/refunded order line is handled by
+// services/stockRelease.js so every order path shares one idempotent ledger.
 
 // Helper functions
 function generateSessionToken() {
@@ -1102,12 +1131,8 @@ router.put('/:id/status', authenticateToken, requireAdmin, async (req, res) => {
                 timestamp: new Date() 
             });
             
-            if (status === 'cancelled' && oldStatus !== 'cancelled') {
-                // Restore inventory
-                for (const item of order.items) {
-                    await restoreCheckoutStock(item, 'cancel', 'Order cancelled by admin');
-                }
-            }
+            // Inventory restoration happens after the order is saved through the
+            // shared idempotent release ledger (below).
         }
         
         if (trackingNumber !== undefined) order.trackingNumber = trackingNumber;
@@ -1122,6 +1147,15 @@ router.put('/:id/status', authenticateToken, requireAdmin, async (req, res) => {
         }
         
         await order.save();
+
+        let stockRelease = null;
+        if (status === 'cancelled' && oldStatus !== 'cancelled') {
+            stockRelease = await releaseOrderStock(order._id, {
+                type: 'cancel',
+                reason: 'Order cancelled by admin',
+                log: logInventoryChange
+            });
+        }
         
         // Send status update email
         if (status && status !== oldStatus) {
@@ -1129,7 +1163,7 @@ router.put('/:id/status', authenticateToken, requireAdmin, async (req, res) => {
             if (user) sendOrderStatusUpdate(order, user, oldStatus).catch(() => {});
         }
         
-        res.json({ success: true, data: order });
+        res.json({ success: true, data: order, stockRelease });
     } catch (err) {
         res.status(500).json({ success: false, message: 'Failed to update order status' });
     }
@@ -1156,12 +1190,13 @@ router.post('/:id/cancel', authenticateToken, async (req, res) => {
         order.timeline.push({ status: 'cancelled', note: reason || 'Cancelled by customer', timestamp: new Date() });
         await order.save();
         
-        // Restore inventory
-        for (const item of order.items) {
-            await restoreCheckoutStock(item, 'cancel', 'Order cancelled by customer');
-        }
+        const stockRelease = await releaseOrderStock(order._id, {
+            type: 'cancel',
+            reason: 'Order cancelled by customer',
+            log: logInventoryChange
+        });
         
-        res.json({ success: true, data: order });
+        res.json({ success: true, data: order, stockRelease });
     } catch (err) {
         res.status(500).json({ success: false, message: 'Failed to cancel order' });
     }
@@ -1443,21 +1478,88 @@ router.post('/admin/checkout/:sessionToken/recover', authenticateToken, requireA
 async function createOrderFromCheckout(session) {
     const orderNumber = generateOrderNumber();
 
-    const orderItems = session.items.map(item => ({
-        productId: item.productId,
-        name: item.name,
-        quantity: item.quantity,
-        price: item.price,
-        originalPrice: item.originalPrice || 0,
-        discount: 0,
-        lineTotal: item.price * item.quantity,
-        image: item.image,
-        size: item.size,
-        color: item.color,
-        sku: item.sku,
-        brand: item.brand,
-        category: item.category
-    }));
+    // Resolve the exact variant for every line and snapshot its identity. This
+    // mirrors POST /api/orders so stock release can never guess later.
+    const orderItems = [];
+    const deductions = [];
+    for (const item of session.items) {
+        const product = await Product.findById(item.productId);
+        if (!product) {
+            // Keep the line for the customer record; the release ledger will
+            // quarantine it because the product no longer exists.
+            orderItems.push({
+                lineId: crypto.randomUUID(),
+                productId: item.productId,
+                name: item.name,
+                quantity: item.quantity,
+                price: item.price,
+                originalPrice: item.originalPrice || 0,
+                discount: 0,
+                lineTotal: item.price * item.quantity,
+                image: item.image,
+                size: item.size || '',
+                color: item.color || '',
+                sku: item.sku || '',
+                brand: item.brand,
+                category: item.category
+            });
+            continue;
+        }
+
+        let variant = null;
+        if (hasVariants(product)) {
+            const resolution = resolveVariant(product, item.size, item.color);
+            if (resolution.status === 'ambiguous') {
+                throw new Error(`Multiple variants match the selected size and color for "${product.name}".`);
+            }
+            if (resolution.status !== 'exact') {
+                throw new Error(`Please select an available size and color for "${product.name}".`);
+            }
+            variant = resolution.variant;
+        }
+
+        const size = variant ? (variant.size || '') : (item.size || '');
+        const color = variant ? (variant.color || '') : (item.color || '');
+        const variantId = variant ? String(variant._id) : '';
+        // Deduct from limitedPieces only when that is the source the checkout
+        // validated; a variant product must never deduct the aggregate field.
+        const useLimited = !variant && !(Number(product.stock) > 0) && !!product.limitedAvailable;
+
+        orderItems.push({
+            lineId: crypto.randomUUID(),
+            productId: item.productId,
+            name: item.name,
+            quantity: item.quantity,
+            price: item.price,
+            originalPrice: item.originalPrice || 0,
+            discount: 0,
+            lineTotal: item.price * item.quantity,
+            image: item.image,
+            size,
+            color,
+            sku: variant?.sku || item.sku || '',
+            variantId,
+            variantKey: variant ? variantKeyOf(size, color, variant.sku) : '',
+            variantSku: variant?.sku || '',
+            limited: useLimited,
+            brand: item.brand,
+            category: item.category
+        });
+
+        if (!product.preOrder) {
+            deductions.push({
+                productId: item.productId,
+                name: product.name,
+                qty: item.quantity,
+                limited: useLimited,
+                // Only a matched variant may drive the variant stock update. A
+                // non-variant product must not fall into the size/color branch.
+                size: variant ? size : '',
+                color: variant ? color : '',
+                variantId
+            });
+        }
+    }
 
     const subtotal = session.items.reduce((sum, item) => sum + item.price * item.quantity, 0);
     const deliveryFee = session.deliveryFee || 0;
@@ -1467,16 +1569,13 @@ async function createOrderFromCheckout(session) {
 
     // Deduct stock BEFORE the order is saved so stock can never go negative.
     const applied = [];
-    for (const item of session.items) {
-        const product = await Product.findById(item.productId);
-        if (!product) continue;
-        if (product.preOrder) continue;
-        const ok = await applyStockDeduction({ productId: item.productId, qty: item.quantity, limited: !!product.limitedAvailable });
+    for (const update of deductions) {
+        const ok = await applyStockDeduction(update);
         if (!ok) {
             for (const a of applied) await restoreStockDeduction(a);
-            throw new Error(`Insufficient stock for "${product.name}". Please reduce the quantity or refresh your cart.`);
+            throw new Error(`Insufficient stock for "${update.name}". Please reduce the quantity or refresh your cart.`);
         }
-        applied.push({ productId: item.productId, qty: item.quantity, limited: !!product.limitedAvailable });
+        applied.push(update);
     }
 
     const order = new Order({

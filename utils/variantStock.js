@@ -13,26 +13,35 @@ function hasVariants(product) {
     return getVariants(product).length > 0;
 }
 
-function findVariant(product, size, color) {
+// Stable key for a size/color combination. Stored on order lines so later
+// product edits cannot silently change which variant a line refers to.
+function variantKeyOf(size, color, sku) {
+    return [normalize(size), normalize(color), normalize(sku)].join('|');
+}
+
+function resolveVariant(product, size, color) {
     const list = getVariants(product);
-    if (!list.length) return null;
+    if (!list.length) return { status: 'not_variant_product', variant: null, candidates: [] };
 
     const wantSize = normalize(size);
     const wantColor = normalize(color);
-    // Without a selected size or color we cannot safely pick a variant.
-    if (!wantSize && !wantColor) return null;
+    // Without any selected option we cannot safely pick a variant.
+    if (!wantSize && !wantColor) return { status: 'missing', variant: null, candidates: [] };
 
-    const exact = list.find(v =>
+    // Exact size+color only. Wildcard/"any" fallbacks are intentionally not
+    // allowed: they can silently reserve stock from the wrong variant.
+    const candidates = list.filter(v =>
         normalize(v.size) === wantSize && normalize(v.color) === wantColor
     );
-    if (exact) return exact;
 
-    // Variants may leave one dimension blank to mean "any".
-    return list.find(v => {
-        const vSize = normalize(v.size);
-        const vColor = normalize(v.color);
-        return (!vSize || vSize === wantSize) && (!vColor || vColor === wantColor);
-    }) || null;
+    if (candidates.length === 1) return { status: 'exact', variant: candidates[0], candidates };
+    if (candidates.length > 1) return { status: 'ambiguous', variant: null, candidates };
+    return { status: 'missing', variant: null, candidates: [] };
+}
+
+function findVariant(product, size, color) {
+    const resolved = resolveVariant(product, size, color);
+    return resolved.status === 'exact' ? resolved.variant : null;
 }
 
 function variantStock(product, size, color) {
@@ -86,6 +95,8 @@ module.exports = {
     normalize,
     getVariants,
     hasVariants,
+    variantKeyOf,
+    resolveVariant,
     findVariant,
     variantStock,
     variantsTotal,
